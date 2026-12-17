@@ -1,0 +1,12 @@
+node_modules/
+.expo/
+dist-verify/
+android/
+!scripts/android/
+ios/
+artifacts/
+*.keystore
+*.jks
+*.p12
+.env*
+.DS_Store

@@ -1,0 +1,49 @@
+{
+  "name": "baby-tracker",
+  "version": "1.0.1",
+  "private": true,
+  "main": "expo-router/entry",
+  "scripts": {
+    "start": "expo start",
+    "android": "expo run:android",
+    "db:seed": "node scripts/build-starter-db.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "verify:bundle": "npx expo export --platform android --output-dir dist-verify && rm -rf dist-verify",
+    "verify": "npm run db:seed && npm run typecheck && npm test && npm run verify:bundle",
+    "apk": "bash scripts/android/build.sh"
+  },
+  "dependencies": {
+    "@expo-google-fonts/dm-sans": "^0.4.2",
+    "@expo/config-plugins": "~58.0.0",
+    "@expo/vector-icons": "^15.0.2",
+    "@noble/ciphers": "^2.5.0",
+    "@noble/hashes": "^2.5.0",
+    "expo": "~58.1.2",
+    "expo-constants": "~58.0.16",
+    "expo-crypto": "~58.0.9",
+    "expo-document-picker": "~58.0.5",
+    "expo-file-system": "~58.0.17",
+    "expo-font": "~58.0.12",
+    "expo-linking": "~58.0.17",
+    "expo-localization": "~58.0.5",
+    "expo-notifications": "~58.1.11",
+    "expo-router": "~58.0.35",
+    "expo-sharing": "~58.0.24",
+    "expo-splash-screen": "~58.0.15",
+    "expo-sqlite": "~58.0.18",
+    "expo-status-bar": "~58.0.6",
+    "expo-system-ui": "~58.0.7",
+    "react": "19.3.0",
+    "react-dom": "^19.3.0",
+    "react-native": "0.88.2",
+    "react-native-gesture-handler": "~3.3.0",
+    "react-native-safe-area-context": "~5.11.1",
+    "react-native-screens": "~4.31.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.3",
+    "typescript": "~6.0.3",
+    "vitest": "^3.2.7"
+  }
+}
