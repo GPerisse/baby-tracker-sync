@@ -27,7 +27,7 @@ import {
   updateEvent,
 } from '@/features/logging/loggingService';
 import { getLocalTimeParts, resolveEditedTime } from '@/features/time/timezone';
-import { parseLocaleNumber } from '@/features/units/volume';
+import { buildBottleQuickAmounts, parseLocaleNumber } from '@/features/units/volume';
 import { ptBR } from '@/i18n/ptBR';
 import { getActivityTitle } from '@/ui/components/eventFormatting';
 import { UnitAmountInput } from '@/ui/components/UnitAmountInput';
@@ -59,6 +59,7 @@ export default function EditEventScreen() {
 
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [amountError, setAmountError] = useState<string | null>(null);
   const [movedNotice, setMovedNotice] = useState<string | null>(null);
 
   const amountRef = useRef<React.ComponentRef<typeof TextInput>>(null);
@@ -133,6 +134,7 @@ export default function EditEventScreen() {
   const handleSave = async () => {
     if (saving) return;
     setErrorMsg(null);
+    setAmountError(null);
     setSaving(true);
 
     try {
@@ -146,7 +148,7 @@ export default function EditEventScreen() {
       if (ev.activity_code === 'bottle' || ev.activity_code === 'pumping') {
         const parsed = parseLocaleNumber(amountStr);
         if (parsed === null || parsed <= 0) {
-          setErrorMsg(ptBR.errors.amountRequired);
+          setAmountError(ptBR.errors.amountRequired);
           amountRef.current?.focus();
           setSaving(false);
           return;
@@ -190,9 +192,14 @@ export default function EditEventScreen() {
       }
     } catch (err) {
       if (err instanceof ValidationError) {
-        setErrorMsg(err.message);
-        if (err.code === 'END_BEFORE_START') {
-          endTimeRef.current?.focus();
+        if (err.field === 'amount') {
+          setAmountError(err.message);
+          amountRef.current?.focus();
+        } else {
+          setErrorMsg(err.message);
+          if (err.code === 'END_BEFORE_START') {
+            endTimeRef.current?.focus();
+          }
         }
       } else if (err instanceof ConflictError) {
         setErrorMsg(err.message);
@@ -320,9 +327,14 @@ export default function EditEventScreen() {
               ref={amountRef}
               label="Volume"
               value={amountStr}
-              onChangeText={setAmountStr}
+              onChangeText={(t) => {
+                setAmountStr(t);
+                setAmountError(null);
+              }}
               unit={unit}
               onChangeUnit={setUnit}
+              quickAmounts={ev.activity_code === 'bottle' ? buildBottleQuickAmounts(unit) : undefined}
+              error={amountError}
             />
           ) : null}
 

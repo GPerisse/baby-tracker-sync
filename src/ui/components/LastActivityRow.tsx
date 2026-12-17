@@ -7,6 +7,7 @@ interface LastActivityRowProps {
   label: string;
   summary: string | null;
   relativeTime?: string | null;
+  caregiverName?: string | null;
   emptyActionLabel?: string;
   onPress?: () => void;
 }
@@ -15,10 +16,15 @@ export function LastActivityRow({
   label,
   summary,
   relativeTime,
+  caregiverName,
   emptyActionLabel,
   onPress,
 }: LastActivityRowProps) {
   const { theme } = useTheme();
+  const caregiver = caregiverName?.trim() || null;
+  const metaText = [relativeTime, caregiver ? `Por ${caregiver}` : null]
+    .filter(Boolean)
+    .join(' · ');
 
   return (
     <Pressable
@@ -27,7 +33,7 @@ export function LastActivityRow({
       accessibilityRole={onPress ? 'button' : 'text'}
       accessibilityLabel={
         summary
-          ? `${label}: ${summary}${relativeTime ? `, ${relativeTime}` : ''}`
+          ? `${label}: ${summary}${metaText ? `, ${metaText}` : ''}`
           : `${label}: ${emptyActionLabel ?? 'Sem registro'}`
       }
       style={({ pressed }) => [
@@ -43,9 +49,9 @@ export function LastActivityRow({
         {summary ? (
           <>
             <Text style={[styles.summary, { color: theme.text }]}>{summary}</Text>
-            {relativeTime ? (
+            {metaText ? (
               <Text style={[styles.relative, { color: theme.textMuted }]}>
-                {relativeTime}
+                {metaText}
               </Text>
             ) : null}
           </>

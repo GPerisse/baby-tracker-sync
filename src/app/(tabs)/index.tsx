@@ -337,6 +337,11 @@ export default function TodayScreen() {
             nowIso={nowIso}
             activeSleepStartAt={snapshot.activeSleep?.event.start_at ?? null}
             lastWakeUpAt={snapshot.lastWakeUpAt}
+            caregiverName={
+              snapshot.activeSleep
+                ? snapshot.activeSleep.caregiverName
+                : snapshot.lastWakeUpCaregiverName
+            }
             busy={busyAction}
             onStartSleep={handleStartSleep}
             onStopSleep={handleStopSleep}
@@ -403,6 +408,7 @@ export default function TodayScreen() {
               relativeTime={
                 snapshot.lastFeed ? formatRelativeTime(snapshot.lastFeed.event.start_at, nowIso) : null
               }
+              caregiverName={snapshot.lastFeed?.caregiverName}
               emptyActionLabel="Registrar alimentação"
               onPress={() =>
                 snapshot.lastFeed
@@ -420,6 +426,7 @@ export default function TodayScreen() {
                   ? formatRelativeTime(snapshot.lastDiaper.event.start_at, nowIso)
                   : null
               }
+              caregiverName={snapshot.lastDiaper?.caregiverName}
               emptyActionLabel="Registrar troca"
               onPress={() =>
                 snapshot.lastDiaper

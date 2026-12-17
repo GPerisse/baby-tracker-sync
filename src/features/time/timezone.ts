@@ -67,6 +67,19 @@ export function getLocalDateKey(utcIso: string, timeZone: string): string {
   return getLocalTimeParts(utcIso, timeZone).dateKey;
 }
 
+export function subtractMinutesToLocalParts(
+  baseIso: string,
+  minutes: number,
+  timeZone: string,
+): LocalDateTimeParts {
+  const baseMs = Date.parse(baseIso);
+  if (!Number.isFinite(baseMs) || !Number.isFinite(minutes)) {
+    throw new ValidationError('INVALID_TIME', 'Horário base inválido.');
+  }
+  const shiftedIso = new Date(baseMs - minutes * 60_000).toISOString();
+  return getLocalTimeParts(shiftedIso, timeZone);
+}
+
 // Keep civil dates independent of the device's time zone while editing.
 export function formatDateInput(value: string): string {
   return value.replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$3/$2/$1');

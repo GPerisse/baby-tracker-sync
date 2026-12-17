@@ -14,6 +14,7 @@ interface SleepStatusCardProps {
   nowIso: string;
   activeSleepStartAt: string | null;
   lastWakeUpAt: string | null;
+  caregiverName?: string | null;
   busy: boolean;
   onStartSleep: () => void;
   onStopSleep: () => void;
@@ -25,6 +26,7 @@ export function SleepStatusCard({
   nowIso,
   activeSleepStartAt,
   lastWakeUpAt,
+  caregiverName,
   busy,
   onStartSleep,
   onStopSleep,
@@ -34,8 +36,9 @@ export function SleepStatusCard({
   const startAt = activeSleepStartAt ?? lastWakeUpAt;
   const elapsed = startAt ? Math.max(0, Date.parse(nowIso) - Date.parse(startAt)) : 0;
   const status = activeSleepStartAt ? 'Dormindo' : lastWakeUpAt ? 'Em vigília' : 'Cronômetro de sono';
+  const caregiver = caregiverName?.trim() || null;
   const detail = startAt
-    ? `${activeSleepStartAt ? 'Início' : 'Acordou'} às ${formatClockTime(startAt, timeZone)}`
+    ? `${activeSleepStartAt ? 'Início' : 'Acordou'} às ${formatClockTime(startAt, timeZone)}${caregiver ? ` · Por ${caregiver}` : ''}`
     : 'Ainda não há registro de despertar';
   const spoken = startAt ? `${childName}: ${status.toLowerCase()} há ${formatDuration(elapsed)}. ${detail}` : detail;
   const action = activeSleepStartAt ? 'Encerrar sono' : 'Iniciar sono';

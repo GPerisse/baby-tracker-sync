@@ -7,8 +7,10 @@ import {
   localDateAndTimeToUtcIso,
   splitIntervalByLocalDays,
   resolveEditedTime,
+  subtractMinutesToLocalParts,
 } from '@/features/time/timezone';
 import {
+  buildBottleQuickAmounts,
   formatVolumeForDisplay,
   parseLocaleNumber,
   toCanonicalMl,
@@ -54,6 +56,52 @@ describe('volume conversions and round-trips', () => {
     expect(parseLocaleNumber('0')).toBe(0);
     expect(parseLocaleNumber('abc')).toBeNull();
   });
+
+  it('builds bottle quick amounts with converted last volume or highlights matching preset', () => {
+    expect(buildBottleQuickAmounts('ml').map((o) => o.label)).toEqual([
+      '60 mL',
+      '90 mL',
+      '120 mL',
+      '150 mL',
+    ]);
+    expect(buildBottleQuickAmounts('fl_oz').map((o) => o.label)).toEqual([
+      '2 fl oz',
+      '3 fl oz',
+      '4 fl oz',
+      '5 fl oz',
+    ]);
+
+    const withCustomMl = buildBottleQuickAmounts('ml', {
+      amount_ml: 80,
+      entered_amount: 80,
+      entered_unit: 'ml',
+    });
+    expect(withCustomMl[0]).toEqual({
+      label: 'Última: 80 mL',
+      amount: 80,
+      emphasized: true,
+    });
+    expect(withCustomMl).toHaveLength(5);
+
+    const withMatchingPreset = buildBottleQuickAmounts('ml', {
+      amount_ml: 120,
+      entered_amount: 120,
+      entered_unit: 'ml',
+    });
+    expect(withMatchingPreset).toHaveLength(4);
+    expect(withMatchingPreset.find((o) => o.amount === 120)?.emphasized).toBe(true);
+
+    const convertedFromFlOz = buildBottleQuickAmounts('ml', {
+      amount_ml: toCanonicalMl(4, 'fl_oz'),
+      entered_amount: 4,
+      entered_unit: 'fl_oz',
+    });
+    expect(convertedFromFlOz[0]).toEqual({
+      label: 'Última: 118 mL',
+      amount: 118,
+      emphasized: true,
+    });
+  });
 });
 
 describe('timezone day boundaries, midnight splitting, and DST', () => {
@@ -94,5 +142,34 @@ describe('timezone day boundaries, midnight splitting, and DST', () => {
 
     const lateNight = localDateAndTimeToUtcIso('2026-11-01', '23:30', tz);
     expect(getLocalDateKey(lateNight, tz)).toBe('2026-11-01');
+  });
+
+  it('subtracts minutes into local date and time parts including midnight and year rollover', () => {
+    const tz = 'America/Sao_Paulo';
+    const sameDayBase = localDateAndTimeToUtcIso('2026-10-11', '02:20', tz);
+    expect(subtractMinutesToLocalParts(sameDayBase, 5, tz)).toMatchObject({
+      dateKey: '2026-10-11',
+      hhmm: '02:15',
+    });
+    expect(subtractMinutesToLocalParts(sameDayBase, 15, tz)).toMatchObject({
+      dateKey: '2026-10-11',
+      hhmm: '02:05',
+    });
+
+    const afterMidnightBase = localDateAndTimeToUtcIso('2026-10-11', '00:10', tz);
+    expect(subtractMinutesToLocalParts(afterMidnightBase, 15, tz)).toMatchObject({
+      dateKey: '2026-10-10',
+      hhmm: '23:55',
+    });
+    expect(subtractMinutesToLocalParts(afterMidnightBase, 30, tz)).toMatchObject({
+      dateKey: '2026-10-10',
+      hhmm: '23:40',
+    });
+
+    const newYearBase = localDateAndTimeToUtcIso('2027-01-01', '00:03', tz);
+    expect(subtractMinutesToLocalParts(newYearBase, 5, tz)).toMatchObject({
+      dateKey: '2026-12-31',
+      hhmm: '23:58',
+    });
   });
 });

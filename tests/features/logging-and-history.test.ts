@@ -12,6 +12,7 @@ import {
 import { ConflictError, ValidationError } from '@/features/common/errors';
 import {
   getHandoffSummary,
+  getLastBottleVolume,
   getPatternsSummary,
   getTimelineForDay,
   getTodaySnapshot,
@@ -372,6 +373,102 @@ describe('Care logging workflows and history read models', () => {
       expect(dur.lastSide).toBe('left');
       expect(dur.leftMs).toBe(9 * 60_000);
       expect(dur.rightMs).toBe(7 * 60_000);
+    } finally {
+      raw.close();
+    }
+  });
+
+  it('exposes lastWakeUpCaregiverName and lastBottleVolume in TodaySnapshot and getLastBottleVolume', async () => {
+    const { raw, db, wq } = await setupDb();
+    try {
+      const tz = 'America/Sao_Paulo';
+      const mila = await createChild(db, wq, {
+        displayName: 'Mila',
+        reportingTimezone: tz,
+        preferredVolumeUnit: 'ml',
+      });
+      const leo = await createChild(db, wq, {
+        displayName: 'Leo',
+        reportingTimezone: tz,
+        preferredVolumeUnit: 'ml',
+      });
+      const ana = await createCaregiver(db, wq, 'Ana');
+      const bruno = await createCaregiver(db, wq, 'Bruno');
+
+      const emptySnap = await getTodaySnapshot(db, mila.id);
+      expect(emptySnap?.lastWakeUpCaregiverName).toBeNull();
+      expect(emptySnap?.lastBottleVolume).toBeNull();
+      expect(await getLastBottleVolume(db, mila.id)).toBeNull();
+
+      // Pumping should not count as lastBottleVolume
+      await logVolumeEvent(db, wq, {
+        childId: mila.id,
+        activityCode: 'pumping',
+        amount: 70,
+        unit: 'ml',
+        startAt: localDateAndTimeToUtcIso('2026-10-11', '01:00', tz),
+        caregiverId: ana.id,
+      });
+      expect(await getLastBottleVolume(db, mila.id)).toBeNull();
+
+      await logSleepRetrospective(db, wq, {
+        childId: mila.id,
+        startAt: localDateAndTimeToUtcIso('2026-10-11', '01:15', tz),
+        endAt: localDateAndTimeToUtcIso('2026-10-11', '03:45', tz),
+        caregiverId: ana.id,
+      });
+
+      const firstBottle = await logVolumeEvent(db, wq, {
+        childId: mila.id,
+        activityCode: 'bottle',
+        amount: 90,
+        unit: 'ml',
+        startAt: localDateAndTimeToUtcIso('2026-10-11', '04:00', tz),
+        caregiverId: ana.id,
+      });
+
+      const secondBottle = await logVolumeEvent(db, wq, {
+        childId: mila.id,
+        activityCode: 'bottle',
+        amount: 125,
+        unit: 'ml',
+        startAt: localDateAndTimeToUtcIso('2026-10-11', '07:00', tz),
+        caregiverId: bruno.id,
+      });
+
+      // More recent nursing changes lastFeed to nursing, while lastBottleVolume stays on secondBottle
+      await logRetrospectiveNursing(db, wq, {
+        childId: mila.id,
+        startAt: localDateAndTimeToUtcIso('2026-10-11', '09:30', tz),
+        leftMinutes: 10,
+        rightMinutes: 5,
+        firstSide: 'left',
+        caregiverId: bruno.id,
+      });
+
+      expect(firstBottle.id).not.toBe(secondBottle.id);
+
+      const snap = await getTodaySnapshot(db, mila.id);
+      expect(snap?.lastWakeUpCaregiverName).toBe('Ana');
+      expect(snap?.lastFeed?.event.activity_code).toBe('nursing');
+      expect(snap?.lastFeed?.caregiverName).toBe('Bruno');
+      expect(snap?.lastBottleVolume).toEqual({
+        event_id: secondBottle.id,
+        amount_ml: 125,
+        entered_amount: 125,
+        entered_unit: 'ml',
+      });
+      expect(await getLastBottleVolume(db, mila.id)).toEqual(snap?.lastBottleVolume);
+      expect(await getLastBottleVolume(db, leo.id)).toBeNull();
+
+      // A newer completed sleep without caregiver clears lastWakeUpCaregiverName to null
+      await logSleepRetrospective(db, wq, {
+        childId: mila.id,
+        startAt: localDateAndTimeToUtcIso('2026-10-11', '10:00', tz),
+        endAt: localDateAndTimeToUtcIso('2026-10-11', '11:15', tz),
+      });
+      const updatedSnap = await getTodaySnapshot(db, mila.id);
+      expect(updatedSnap?.lastWakeUpCaregiverName).toBeNull();
     } finally {
       raw.close();
     }

@@ -148,12 +148,30 @@ export async function getEventById(
   return hydrated ?? null;
 }
 
+export async function getLastBottleVolume(
+  db: SqliteExecutor,
+  childId: string,
+): Promise<VolumeEntryRow | null> {
+  const row = await db.getFirstAsync<VolumeEntryRow>(
+    `SELECT ve.event_id, ve.amount_ml, ve.entered_amount, ve.entered_unit
+     FROM volume_entries ve
+     JOIN events e ON e.id = ve.event_id
+     WHERE e.child_id = ? AND e.activity_code = 'bottle' AND e.status = 'completed'
+     ORDER BY e.start_at DESC, e.id DESC
+     LIMIT 1`,
+    [childId],
+  );
+  return row ?? null;
+}
+
 export interface TodaySnapshot {
   child: ChildRow;
   activeSleep: HydratedEvent | null;
   lastWakeUpAt: string | null;
+  lastWakeUpCaregiverName: string | null;
   activeNursing: HydratedEvent | null;
   lastFeed: HydratedEvent | null;
+  lastBottleVolume: VolumeEntryRow | null;
   lastUsedNursingSide: NursingSide | null;
   lastDiaper: HydratedEvent | null;
   shortcuts: ChildShortcutPreference[];
@@ -175,10 +193,15 @@ export async function getTodaySnapshot(
     [childId],
   );
 
-  const lastCompletedSleepRow = await db.getFirstAsync<{ end_at: string }>(
-    `SELECT end_at FROM events
-     WHERE child_id = ? AND activity_code = 'sleep' AND status = 'completed' AND end_at IS NOT NULL
-     ORDER BY end_at DESC, id DESC LIMIT 1`,
+  const lastCompletedSleepRow = await db.getFirstAsync<{
+    end_at: string;
+    caregiver_name: string | null;
+  }>(
+    `SELECT e.end_at, c.display_name AS caregiver_name
+     FROM events e
+     LEFT JOIN caregivers c ON c.id = e.caregiver_id
+     WHERE e.child_id = ? AND e.activity_code = 'sleep' AND e.status = 'completed' AND e.end_at IS NOT NULL
+     ORDER BY e.end_at DESC, e.id DESC LIMIT 1`,
     [childId],
   );
 
@@ -225,7 +248,10 @@ export async function getTodaySnapshot(
     [childId],
   );
 
-  const shortcuts = await getChildShortcuts(db, childId);
+  const [shortcuts, lastBottleVolume] = await Promise.all([
+    getChildShortcuts(db, childId),
+    getLastBottleVolume(db, childId),
+  ]);
 
   const [activeSleep, activeNursing, lastFeed, lastDiaper] = await Promise.all([
     activeSleepRow ? hydrateJoinedRows(db, [activeSleepRow]).then((x) => x[0] ?? null) : null,
@@ -239,8 +265,10 @@ export async function getTodaySnapshot(
     child,
     activeSleep,
     lastWakeUpAt: lastCompletedSleepRow?.end_at ?? null,
+    lastWakeUpCaregiverName: lastCompletedSleepRow?.caregiver_name ?? null,
     activeNursing,
     lastFeed,
+    lastBottleVolume,
     lastUsedNursingSide: lastNursingSegment?.side ?? null,
     lastDiaper,
     shortcuts,

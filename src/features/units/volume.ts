@@ -74,3 +74,54 @@ export function formatVolumeForDisplay(
   const numStr = formatVolumeNumber(entry, targetUnit, locale);
   return targetUnit === 'ml' ? `${numStr} mL` : `${numStr} fl oz`;
 }
+
+export interface QuickVolumeOption {
+  label: string;
+  amount: number;
+  emphasized?: boolean;
+}
+
+const BOTTLE_PRESETS_ML = [60, 90, 120, 150] as const;
+const BOTTLE_PRESETS_FL_OZ = [2, 3, 4, 5] as const;
+
+export function buildBottleQuickAmounts(
+  unit: VolumeUnit,
+  lastBottle?: { amount_ml: number; entered_amount: number; entered_unit: VolumeUnit } | null,
+): QuickVolumeOption[] {
+  const unitSuffix = unit === 'ml' ? 'mL' : 'fl oz';
+  const baseAmounts = unit === 'ml' ? BOTTLE_PRESETS_ML : BOTTLE_PRESETS_FL_OZ;
+
+  let computedLast: number | null = null;
+  if (lastBottle && lastBottle.amount_ml > 0) {
+    if (lastBottle.entered_unit === unit && lastBottle.entered_amount > 0) {
+      computedLast = Math.round(lastBottle.entered_amount * 100) / 100;
+    } else {
+      const converted = mlToUnit(lastBottle.amount_ml, unit);
+      computedLast = unit === 'ml' ? Math.round(converted) : Math.round(converted * 10) / 10;
+    }
+    if (computedLast <= 0) {
+      computedLast = null;
+    }
+  }
+
+  const lastAmount = computedLast;
+  const matchesPreset =
+    lastAmount !== null && baseAmounts.some((preset) => Math.abs(preset - lastAmount) < 0.001);
+
+  const options: QuickVolumeOption[] = baseAmounts.map((preset) => ({
+    label: `${preset} ${unitSuffix}`,
+    amount: preset,
+    emphasized: matchesPreset && lastAmount !== null && Math.abs(preset - lastAmount) < 0.001,
+  }));
+
+  if (lastAmount !== null && !matchesPreset) {
+    const formatted = formatNumericValue(lastAmount, 2);
+    options.unshift({
+      label: `Última: ${formatted} ${unitSuffix}`,
+      amount: lastAmount,
+      emphasized: true,
+    });
+  }
+
+  return options;
+}

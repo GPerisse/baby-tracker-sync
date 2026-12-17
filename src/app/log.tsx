@@ -15,7 +15,14 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useDatabase } from '@/db/DatabaseContext';
-import type { ActivityCode, CaregiverRow, ChildRow, NursingSide, VolumeUnit } from '@/db/types';
+import type {
+  ActivityCode,
+  CaregiverRow,
+  ChildRow,
+  NursingSide,
+  VolumeEntryRow,
+  VolumeUnit,
+} from '@/db/types';
 import {
   getChildById,
   getHouseholdSettings,
@@ -24,6 +31,7 @@ import {
 } from '@/features/children/childrenService';
 import { generateUuid } from '@/features/common/clock';
 import { ValidationError } from '@/features/common/errors';
+import { getLastBottleVolume } from '@/features/history/historyService';
 import {
   logDiaper,
   logNote,
@@ -37,8 +45,9 @@ import {
   getDeviceTimeZone,
   getLocalTimeParts,
   localDateAndTimeToUtcIso,
+  subtractMinutesToLocalParts,
 } from '@/features/time/timezone';
-import { parseLocaleNumber } from '@/features/units/volume';
+import { buildBottleQuickAmounts, parseLocaleNumber } from '@/features/units/volume';
 import { ptBR } from '@/i18n/ptBR';
 import { UnitAmountInput } from '@/ui/components/UnitAmountInput';
 import { FONT_FAMILY, SPACING, TYPOGRAPHY } from '@/ui/theme';
@@ -77,6 +86,9 @@ export default function LogActivityScreen() {
     [],
   );
   const [useNow, setUseNow] = useState<boolean>(() => !params.date);
+  const [timePreset, setTimePreset] = useState<'now' | 5 | 15 | 30 | 'custom'>(() =>
+    params.date ? 'custom' : 'now',
+  );
   const [dateStr, setDateStr] = useState<string>(() => params.date ?? nowParts.dateKey);
   const [endDateStr, setEndDateStr] = useState<string>(() => params.date ?? nowParts.dateKey);
   const [endDateEdited, setEndDateEdited] = useState(false);
@@ -85,6 +97,7 @@ export default function LogActivityScreen() {
 
   const [amountStr, setAmountStr] = useState('');
   const [unit, setUnit] = useState<VolumeUnit>('ml');
+  const [lastBottleVolume, setLastBottleVolume] = useState<VolumeEntryRow | null>(null);
   const [diaperType, setDiaperType] = useState<'wet' | 'dirty' | 'both'>('wet');
   const [nursingMode, setNursingMode] = useState<'timer' | 'past'>(() =>
     params.date ? 'past' : 'timer',
@@ -112,12 +125,16 @@ export default function LogActivityScreen() {
       const targetChild = params.childId
         ? await getChildById(db, params.childId)
         : await getSelectedChild(db);
-      const settings = await getHouseholdSettings(db);
-      const cgs = await listCaregivers(db);
+      const [settings, cgs, latestBottle] = await Promise.all([
+        getHouseholdSettings(db),
+        listCaregivers(db),
+        targetChild ? getLastBottleVolume(db, targetChild.id) : Promise.resolve(null),
+      ]);
       if (!active) return;
       if (targetChild) {
         setChild(targetChild);
         setUnit(targetChild.preferred_volume_unit);
+        setLastBottleVolume(latestBottle);
         const tzParts = getLocalTimeParts(
           new Date().toISOString(),
           targetChild.reporting_timezone,
@@ -136,6 +153,11 @@ export default function LogActivityScreen() {
       active = false;
     };
   }, [db, params.childId, params.date]);
+
+  const bottleQuickAmounts = useMemo(
+    () => (activity === 'bottle' ? buildBottleQuickAmounts(unit, lastBottleVolume) : undefined),
+    [activity, unit, lastBottleVolume],
+  );
 
   if (!child) {
     return (
@@ -326,20 +348,48 @@ export default function LogActivityScreen() {
           {/* When */}
           <View style={styles.whenSection}>
             <Text style={[styles.label, { color: theme.text }]}>Quando?</Text>
-            <View style={styles.row}>
-              {[
-                { label: 'Agora', val: true },
-                { label: 'Outro horário', val: false },
-              ].map((opt) => {
-                const selected = useNow === opt.val;
+            <View style={styles.whenChipsRow}>
+              {(
+                [
+                  { label: 'Agora', kind: 'now' },
+                  { label: '-5 min', kind: 5 },
+                  { label: '-15 min', kind: 15 },
+                  { label: '-30 min', kind: 30 },
+                  { label: 'Outro horário', kind: 'custom' },
+                ] as const
+              ).map((opt) => {
+                const selected =
+                  opt.kind === 'now' ? useNow : !useNow && timePreset === opt.kind;
                 return (
                   <Pressable
                     key={opt.label}
-                    onPress={() => setUseNow(opt.val)}
+                    onPress={() => {
+                      setTimeError(null);
+                      if (opt.kind === 'now') {
+                        setUseNow(true);
+                        setTimePreset('now');
+                      } else if (opt.kind === 'custom') {
+                        setUseNow(false);
+                        setTimePreset('custom');
+                      } else {
+                        const parts = subtractMinutesToLocalParts(
+                          new Date().toISOString(),
+                          opt.kind,
+                          child.reporting_timezone,
+                        );
+                        setUseNow(false);
+                        setTimePreset(opt.kind);
+                        setDateStr(parts.dateKey);
+                        setTimeStr(parts.hhmm);
+                        if (!endDateEdited) {
+                          setEndDateStr(parts.dateKey);
+                        }
+                      }
+                    }}
                     accessibilityRole="button"
                     accessibilityState={{ selected }}
                     style={[
-                      styles.choiceBtn,
+                      styles.whenChip,
                       {
                         backgroundColor: selected ? theme.primary : theme.surface,
                         borderColor: selected ? theme.primary : theme.border,
@@ -348,8 +398,11 @@ export default function LogActivityScreen() {
                   >
                     <Text
                       style={[
-                        styles.choiceBtnText,
-                        { color: selected ? theme.primaryText : theme.text },
+                        styles.whenChipText,
+                        {
+                          color: selected ? theme.primaryText : theme.text,
+                          fontFamily: selected ? FONT_FAMILY.bold : FONT_FAMILY.medium,
+                        },
                       ]}
                     >
                       {opt.label}
@@ -367,6 +420,7 @@ export default function LogActivityScreen() {
                     value={dateStr}
                     onChangeText={(val) => {
                       setDateStr(val);
+                      setTimePreset('custom');
                       if (!endDateEdited) {
                         setEndDateStr(val);
                       }
@@ -383,7 +437,10 @@ export default function LogActivityScreen() {
                   <Text style={[styles.caption, { color: theme.textMuted }]}>Hora (HH:MM)</Text>
                   <TextInput
                     value={timeStr}
-                    onChangeText={setTimeStr}
+                    onChangeText={(val) => {
+                      setTimeStr(val);
+                      setTimePreset('custom');
+                    }}
                     placeholder="02:15"
                     placeholderTextColor={theme.textMuted}
                     style={[
@@ -408,6 +465,7 @@ export default function LogActivityScreen() {
               }}
               unit={unit}
               onChangeUnit={setUnit}
+              quickAmounts={bottleQuickAmounts}
               error={amountError}
               autoFocus
             />
@@ -788,6 +846,22 @@ const styles = StyleSheet.create({
   row: {
     flexDirection: 'row',
     gap: SPACING.sm,
+  },
+  whenChipsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: SPACING.sm,
+  },
+  whenChip: {
+    minHeight: 48,
+    paddingHorizontal: 14,
+    borderRadius: 12,
+    borderWidth: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  whenChipText: {
+    ...TYPOGRAPHY.bodyMedium,
   },
   choiceBtn: {
     flex: 1,
