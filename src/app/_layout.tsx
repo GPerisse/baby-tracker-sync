@@ -7,12 +7,14 @@ import {
 import { Stack } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
-import React, { useEffect, useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { DatabaseProvider, useDatabase } from '@/db/DatabaseContext';
+import { restoreFromPayload, type HouseholdBackupPayload } from '@/platform/backupService';
 import { cleanupTemporaryExports } from '@/platform/fileTransfer';
-import { reconcileReminders } from '@/platform/remindersService';
+import { reconcileReminders, replaceReminderSchedules } from '@/platform/remindersService';
+import { clearPreRestoreRollback, loadPreRestoreRollback } from '@/platform/restoreRollback';
 import { ThemeProvider, useTheme } from '@/ui/ThemeContext';
 import { FONT_FAMILY, SPACING, TYPOGRAPHY } from '@/ui/theme';
 import BackupScreen from './backup';
@@ -20,9 +22,69 @@ import BackupScreen from './backup';
 SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
 function RecoveryScreen() {
-  const { migrationResult } = useDatabase();
+  const { db, writeQueue, migrationResult, recheckDatabase } = useDatabase();
   const { theme } = useTheme();
   const [showRestore, setShowRestore] = useState(false);
+  const [rollbackPayload, setRollbackPayload] = useState<HouseholdBackupPayload | null>(null);
+  const [restoringRollback, setRestoringRollback] = useState(false);
+  const [rollbackError, setRollbackError] = useState<string | null>(null);
+
+  const canOfferRollback =
+    migrationResult.status === 'corrupt' || migrationResult.status === 'migration_failed';
+
+  useEffect(() => {
+    if (!canOfferRollback) {
+      setRollbackPayload(null);
+      return;
+    }
+    let active = true;
+    loadPreRestoreRollback().then((loaded) => {
+      if (active) {
+        setRollbackPayload(loaded);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [canOfferRollback]);
+
+  const handleRestorePreviousCopy = () => {
+    if (!rollbackPayload || restoringRollback) return;
+    const names = rollbackPayload.tables.children.map((c) => c.display_name).join(', ');
+    const detail = names
+      ? `Os dados deste celular serão revertidos para a cópia salva antes da última restauração (${names}, ${rollbackPayload.counts.events} registros).`
+      : `Os dados deste celular serão revertidos para a cópia salva antes da última restauração (${rollbackPayload.counts.events} registros).`;
+
+    Alert.alert('Restaurar cópia anterior?', detail, [
+      { text: 'Cancelar', style: 'cancel' },
+      {
+        text: 'Restaurar cópia anterior',
+        onPress: async () => {
+          setRestoringRollback(true);
+          setRollbackError(null);
+          try {
+            await restoreFromPayload({
+              liveDb: db,
+              writeQueue,
+              payload: rollbackPayload,
+            });
+            await replaceReminderSchedules(db, writeQueue).catch(() => undefined);
+            await recheckDatabase();
+            await clearPreRestoreRollback();
+            setRollbackPayload(null);
+          } catch (err) {
+            setRollbackError(
+              err instanceof Error
+                ? err.message
+                : 'Não foi possível restaurar a cópia anterior.',
+            );
+          } finally {
+            setRestoringRollback(false);
+          }
+        },
+      },
+    ]);
+  };
 
   if (showRestore) {
     return (
@@ -60,13 +122,61 @@ function RecoveryScreen() {
     <SafeAreaView style={[styles.recoveryContainer, { backgroundColor: theme.background }]}>
       <Text style={[styles.recoveryTitle, { color: theme.text }]}>{title}</Text>
       <Text style={[styles.recoveryBody, { color: theme.textMuted }]}>{body}</Text>
+      {rollbackError ? (
+        <View
+          style={[
+            styles.recoveryErrorBox,
+            { backgroundColor: theme.dangerBg, borderColor: theme.danger },
+          ]}
+        >
+          <Text style={[styles.recoveryErrorText, { color: theme.danger }]}>{rollbackError}</Text>
+        </View>
+      ) : null}
+      {canOfferRollback && rollbackPayload ? (
+        <Pressable
+          onPress={handleRestorePreviousCopy}
+          disabled={restoringRollback}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: restoringRollback }}
+          style={[
+            styles.recoveryButton,
+            {
+              backgroundColor: theme.primary,
+              marginBottom: SPACING.sm,
+              opacity: restoringRollback ? 0.6 : 1,
+            },
+          ]}
+        >
+          <Text style={[styles.recoveryButtonText, { color: theme.primaryText }]}>
+            {restoringRollback ? 'Restaurando cópia anterior…' : 'Restaurar cópia anterior'}
+          </Text>
+        </Pressable>
+      ) : null}
       {migrationResult.status !== 'newer_schema' && (
         <Pressable
           onPress={() => setShowRestore(true)}
+          disabled={restoringRollback}
           accessibilityRole="button"
-          style={[styles.recoveryButton, { backgroundColor: theme.primary }]}
+          accessibilityState={{ disabled: restoringRollback }}
+          style={[
+            styles.recoveryButton,
+            canOfferRollback && rollbackPayload
+              ? {
+                  backgroundColor: theme.surface,
+                  borderColor: theme.primary,
+                  borderWidth: 1,
+                }
+              : { backgroundColor: theme.primary },
+          ]}
         >
-          <Text style={[styles.recoveryButtonText, { color: theme.primaryText }]}>
+          <Text
+            style={[
+              styles.recoveryButtonText,
+              {
+                color: canOfferRollback && rollbackPayload ? theme.primary : theme.primaryText,
+              },
+            ]}
+          >
             Restaurar uma cópia de segurança
           </Text>
         </Pressable>
@@ -78,6 +188,16 @@ function RecoveryScreen() {
 function AppShell() {
   const { db, writeQueue, migrationResult } = useDatabase();
   const { theme } = useTheme();
+  const startupRollbackCheckedRef = useRef(false);
+
+  useEffect(() => {
+    if (!startupRollbackCheckedRef.current) {
+      startupRollbackCheckedRef.current = true;
+      if (migrationResult.status === 'ready') {
+        void clearPreRestoreRollback();
+      }
+    }
+  }, [migrationResult.status]);
 
   useEffect(() => {
     if (migrationResult.status === 'ready') {
@@ -162,6 +282,15 @@ const styles = StyleSheet.create({
   recoveryBody: {
     ...TYPOGRAPHY.body,
     marginBottom: SPACING.lg,
+  },
+  recoveryErrorBox: {
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: SPACING.md,
+    marginBottom: SPACING.md,
+  },
+  recoveryErrorText: {
+    ...TYPOGRAPHY.caption,
   },
   recoveryButton: {
     minHeight: 52,

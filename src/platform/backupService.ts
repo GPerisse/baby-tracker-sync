@@ -314,19 +314,7 @@ async function verifyTableCountsAndFk(
   await checkCount('reminders', expected.reminders);
 }
 
-export async function validateAndStageBackup(
-  stagingDb: SqliteExecutor,
-  encryptedJson: string,
-  passphrase: string,
-): Promise<RestorePreview> {
-  const plaintext = await decryptArchiveJson(encryptedJson, passphrase);
-  let payload: HouseholdBackupPayload;
-  try {
-    payload = JSON.parse(plaintext) as HouseholdBackupPayload;
-  } catch {
-    throw new ArchiveValidationError('O conteúdo do backup não é um JSON válido.');
-  }
-
+function assertValidBackupPayload(payload: HouseholdBackupPayload): void {
   if (!payload || typeof payload !== 'object') {
     throw new ArchiveValidationError('As informações do backup são inválidas.');
   }
@@ -344,6 +332,38 @@ export async function validateAndStageBackup(
   if (!payload.tables || !payload.counts) {
     throw new ArchiveValidationError('Faltam tabelas ou contagens no backup.');
   }
+}
+
+async function replaceDatabaseContentsInTransaction(
+  liveDb: SqliteExecutor,
+  payload: HouseholdBackupPayload,
+): Promise<void> {
+  await liveDb.withTransactionAsync(async () => {
+    await insertPayloadIntoCleanDatabase(liveDb, payload.tables);
+    await verifyTableCountsAndFk(liveDb, payload.counts);
+    const check = await liveDb.getFirstAsync<{ quick_check: string }>('PRAGMA quick_check;');
+    if (check?.quick_check?.toLowerCase() !== 'ok') {
+      throw new ArchiveValidationError(
+        'O banco de dados restaurado não passou na verificação de integridade.',
+      );
+    }
+  });
+}
+
+export async function validateAndStageBackup(
+  stagingDb: SqliteExecutor,
+  encryptedJson: string,
+  passphrase: string,
+): Promise<RestorePreview> {
+  const plaintext = await decryptArchiveJson(encryptedJson, passphrase);
+  let payload: HouseholdBackupPayload;
+  try {
+    payload = JSON.parse(plaintext) as HouseholdBackupPayload;
+  } catch {
+    throw new ArchiveValidationError('O conteúdo do backup não é um JSON válido.');
+  }
+
+  assertValidBackupPayload(payload);
 
   const migResult = await migrateDatabase(stagingDb);
   if (migResult.status !== 'ready') {
@@ -373,6 +393,27 @@ export async function validateAndStageBackup(
   };
 }
 
+export async function restoreFromPayload(input: {
+  liveDb: SqliteExecutor;
+  writeQueue: WriteQueue;
+  payload: HouseholdBackupPayload;
+}): Promise<void> {
+  const { liveDb, writeQueue, payload } = input;
+  assertValidBackupPayload(payload);
+
+  await writeQueue.enqueue(async () => {
+    const state = await liveDb.getFirstAsync<{ user_version: number }>('PRAGMA user_version;');
+    const localVersion = state?.user_version ?? 0;
+    if (localVersion < 1 || localVersion > LATEST_SCHEMA_VERSION) {
+      throw new ArchiveValidationError(
+        'A versão do banco de dados local precisa ser compatível com a do backup.',
+      );
+    }
+    await liveDb.execAsync('PRAGMA foreign_keys = ON;');
+    await replaceDatabaseContentsInTransaction(liveDb, payload);
+  });
+}
+
 export async function commitStagedRestore(input: {
   liveDb: SqliteExecutor;
   writeQueue: WriteQueue;
@@ -391,14 +432,7 @@ export async function commitStagedRestore(input: {
       liveDb,
       input.nowIso ?? new Date().toISOString(),
     );
-    await liveDb.withTransactionAsync(async () => {
-      await insertPayloadIntoCleanDatabase(liveDb, preview.payload.tables);
-      await verifyTableCountsAndFk(liveDb, preview.payload.counts);
-      const check = await liveDb.getFirstAsync<{ quick_check: string }>('PRAGMA quick_check;');
-      if (check?.quick_check !== 'ok') {
-        throw new ArchiveValidationError('O banco de dados restaurado não passou na verificação de integridade.');
-      }
-    });
+    await replaceDatabaseContentsInTransaction(liveDb, preview.payload);
     return { rollbackSnapshot };
   });
 }

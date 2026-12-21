@@ -16,10 +16,17 @@ import {
   ArchiveValidationError,
   commitStagedRestore,
   exportEncryptedBackup,
+  restoreFromPayload,
   validateAndStageBackup,
 } from '@/platform/backupService';
 import { ArchiveDecryptionError, encryptArchiveJson } from '@/platform/crypto';
 import { generateScopedChildCsv } from '@/platform/csvExport';
+import {
+  clearPreRestoreRollback,
+  createMemoryRollbackStorage,
+  loadPreRestoreRollback,
+  savePreRestoreRollback,
+} from '@/platform/restoreRollback';
 
 async function newMemoryDb() {
   const raw = new DatabaseSync(':memory:');
@@ -205,6 +212,127 @@ describe('Encrypted backup, staging restore, and scoped CSV export', () => {
       src.raw.close();
       staging.raw.close();
       dest.raw.close();
+    }
+  });
+
+  it('persists, validates, clears pre-restore rollback snapshots and restores previous household via restoreFromPayload', async () => {
+    const live = await newMemoryDb();
+    const incomingSrc = await newMemoryDb();
+    const staging = await newMemoryDb();
+    const storage = createMemoryRollbackStorage();
+
+    try {
+      expect(await loadPreRestoreRollback(storage)).toBeNull();
+
+      // Original household on phone: Mila + caregiver Ana + bottle + diaper
+      const mila = await createChild(live.db, live.wq, {
+        displayName: 'Mila',
+        reportingTimezone: 'America/Sao_Paulo',
+        preferredVolumeUnit: 'ml',
+      });
+      const ana = await createCaregiver(live.db, live.wq, 'Ana');
+      await logVolumeEvent(live.db, live.wq, {
+        childId: mila.id,
+        activityCode: 'bottle',
+        amount: 120,
+        unit: 'ml',
+        startAt: '2026-10-11T05:00:00.000Z',
+        caregiverId: ana.id,
+        note: 'Mamou tudo',
+      });
+      await logDiaper(live.db, live.wq, {
+        childId: mila.id,
+        type: 'both',
+        startAt: '2026-10-11T05:20:00.000Z',
+        caregiverId: ana.id,
+      });
+
+      // Incoming backup from another household: Noah
+      const noah = await createChild(incomingSrc.db, incomingSrc.wq, {
+        displayName: 'Noah',
+        reportingTimezone: 'UTC',
+      });
+      await startSleep(incomingSrc.db, incomingSrc.wq, {
+        childId: noah.id,
+        startAt: '2026-10-11T06:00:00.000Z',
+      });
+
+      const { encryptedJson } = await exportEncryptedBackup(
+        incomingSrc.db,
+        'family-secret',
+        '2026-10-11T06:05:00.000Z',
+      );
+      const preview = await validateAndStageBackup(staging.db, encryptedJson, 'family-secret');
+
+      const { rollbackSnapshot } = await commitStagedRestore({
+        liveDb: live.db,
+        writeQueue: live.wq,
+        preview,
+        nowIso: '2026-10-11T06:10:00.000Z',
+      });
+
+      await savePreRestoreRollback(rollbackSnapshot, storage);
+
+      // Verify live DB currently holds Noah
+      const afterReplaceChildren = await live.db.getAllAsync<{ display_name: string }>(
+        'SELECT display_name FROM children',
+      );
+      expect(afterReplaceChildren.map((c) => c.display_name)).toEqual(['Noah']);
+
+      // Load rollback snapshot from storage and restore previous household
+      const loadedRollback = await loadPreRestoreRollback(storage);
+      expect(loadedRollback).not.toBeNull();
+      expect(loadedRollback?.counts.children).toBe(1);
+      expect(loadedRollback?.counts.events).toBe(2);
+
+      // Guard: restoreFromPayload refuses to overwrite a newer local schema
+      live.raw.exec('PRAGMA user_version = 99');
+      await expect(
+        restoreFromPayload({
+          liveDb: live.db,
+          writeQueue: live.wq,
+          payload: loadedRollback!,
+        }),
+      ).rejects.toBeInstanceOf(ArchiveValidationError);
+      live.raw.exec('PRAGMA user_version = 1');
+
+      await restoreFromPayload({
+        liveDb: live.db,
+        writeQueue: live.wq,
+        payload: loadedRollback!,
+      });
+
+      const recoveredChildren = await live.db.getAllAsync<{ id: string; display_name: string }>(
+        'SELECT id, display_name FROM children',
+      );
+      expect(recoveredChildren).toEqual([{ id: mila.id, display_name: 'Mila' }]);
+
+      const recoveredBottle = await live.db.getFirstAsync<{ amount_ml: number; note: string }>(
+        `SELECT ve.amount_ml, e.note
+         FROM volume_entries ve
+         JOIN events e ON e.id = ve.event_id`,
+      );
+      expect(recoveredBottle).toEqual({ amount_ml: 120, note: 'Mamou tudo' });
+
+      const recoveredEventsCount = await live.db.getFirstAsync<{ c: number }>(
+        'SELECT COUNT(*) AS c FROM events',
+      );
+      expect(recoveredEventsCount?.c).toBe(2);
+
+      // Clear rollback file and confirm load returns null
+      expect(await clearPreRestoreRollback(storage)).toBe(true);
+      expect(await loadPreRestoreRollback(storage)).toBeNull();
+
+      // Corrupt JSON or malformed structure returns null safely without throwing
+      await storage.write('{not-valid-json');
+      expect(await loadPreRestoreRollback(storage)).toBeNull();
+
+      await storage.write(JSON.stringify({ formatVersion: 1, schemaVersion: 1 }));
+      expect(await loadPreRestoreRollback(storage)).toBeNull();
+    } finally {
+      live.raw.close();
+      incomingSrc.raw.close();
+      staging.raw.close();
     }
   });
 });

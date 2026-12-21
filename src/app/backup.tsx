@@ -29,6 +29,7 @@ import { ArchiveDecryptionError } from '@/platform/crypto';
 import { generateScopedChildCsv } from '@/platform/csvExport';
 import { pickBackupArchiveFile, shareTemporaryFile } from '@/platform/fileTransfer';
 import { replaceReminderSchedules } from '@/platform/remindersService';
+import { savePreRestoreRollback } from '@/platform/restoreRollback';
 import { FONT_FAMILY, SPACING, TYPOGRAPHY } from '@/ui/theme';
 import { useTheme } from '@/ui/ThemeContext';
 
@@ -225,11 +226,17 @@ export default function BackupScreen() {
             setBusy(true);
             setErrorMsg(null);
             try {
-              await commitStagedRestore({
+              const { rollbackSnapshot } = await commitStagedRestore({
                 liveDb: db,
                 writeQueue,
                 preview: restorePreview,
               });
+              let rollbackSaved = true;
+              try {
+                await savePreRestoreRollback(rollbackSnapshot);
+              } catch {
+                rollbackSaved = false;
+              }
               await replaceReminderSchedules(db, writeQueue).catch(() => {
                 Alert.alert('Dados restaurados', 'Confira os horários dos lembretes nas configurações.');
               });
@@ -237,7 +244,11 @@ export default function BackupScreen() {
               setRestorePreview(null);
               setPickedFile(null);
               setRestorePassphrase('');
-              setStatusMsg('Os dados da família foram restaurados.');
+              setStatusMsg(
+                rollbackSaved
+                  ? 'Os dados da família foram restaurados.'
+                  : 'Os dados da família foram restaurados (não foi possível gravar a cópia temporária local).',
+              );
               router.replace('/(tabs)');
             } catch (err) {
               setErrorMsg(
