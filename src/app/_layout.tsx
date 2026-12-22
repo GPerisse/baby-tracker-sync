@@ -4,13 +4,14 @@ import {
   DMSans_700Bold,
   useFonts,
 } from '@expo-google-fonts/dm-sans';
-import { Stack } from 'expo-router';
+import { Stack, useRouter, useSegments } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect, useRef, useState } from 'react';
-import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { DatabaseProvider, useDatabase } from '@/db/DatabaseContext';
+import { AuthProvider, useAuth } from '@/features/auth/AuthContext';
 import { restoreFromPayload, type HouseholdBackupPayload } from '@/platform/backupService';
 import { cleanupTemporaryExports } from '@/platform/fileTransfer';
 import { reconcileReminders, replaceReminderSchedules } from '@/platform/remindersService';
@@ -187,8 +188,13 @@ function RecoveryScreen() {
 
 function AppShell() {
   const { db, writeQueue, migrationResult } = useDatabase();
+  const auth = useAuth();
   const { theme } = useTheme();
+  const router = useRouter();
+  const segments = useSegments();
   const startupRollbackCheckedRef = useRef(false);
+
+  const onLoginRoute = segments[0] === 'login';
 
   useEffect(() => {
     if (!startupRollbackCheckedRef.current) {
@@ -200,16 +206,107 @@ function AppShell() {
   }, [migrationResult.status]);
 
   useEffect(() => {
-    if (migrationResult.status === 'ready') {
+    if (migrationResult.status === 'ready' && auth.status === 'authenticated') {
       reconcileReminders(db, writeQueue).catch(() => undefined);
     }
-  }, [db, writeQueue, migrationResult.status]);
+  }, [db, writeQueue, migrationResult.status, auth.status]);
+
+  useEffect(() => {
+    if (migrationResult.status !== 'ready') {
+      return;
+    }
+    if (auth.status === 'unauthenticated' && !onLoginRoute) {
+      router.replace('/login');
+    } else if (auth.status === 'authenticated' && onLoginRoute) {
+      router.replace('/(tabs)');
+    }
+  }, [migrationResult.status, auth.status, onLoginRoute, router]);
 
   if (migrationResult.status !== 'ready') {
     return (
       <>
         <StatusBar style={theme.mode === 'night' ? 'light' : 'dark'} />
         <RecoveryScreen />
+      </>
+    );
+  }
+
+  if (auth.status === 'loading') {
+    return (
+      <>
+        <StatusBar style={theme.mode === 'night' ? 'light' : 'dark'} />
+        <SafeAreaView style={[styles.loadingContainer, { backgroundColor: theme.background }]}>
+          <ActivityIndicator size="small" color={theme.primary} />
+          <Text style={[styles.loadingText, { color: theme.textMuted }]}>Carregando…</Text>
+        </SafeAreaView>
+      </>
+    );
+  }
+
+  if (auth.status === 'unconfigured') {
+    return (
+      <>
+        <StatusBar style={theme.mode === 'night' ? 'light' : 'dark'} />
+        <SafeAreaView style={[styles.recoveryContainer, { backgroundColor: theme.background }]}>
+          <Text style={[styles.recoveryTitle, { color: theme.text }]}>
+            Configuração do Supabase ausente
+          </Text>
+          <Text style={[styles.recoveryBody, { color: theme.textMuted }]}>
+            Defina as variáveis EXPO_PUBLIC_SUPABASE_URL e EXPO_PUBLIC_SUPABASE_ANON_KEY no arquivo .env e reinicie o aplicativo.
+          </Text>
+        </SafeAreaView>
+      </>
+    );
+  }
+
+  if (auth.status === 'no_household') {
+    return (
+      <>
+        <StatusBar style={theme.mode === 'night' ? 'light' : 'dark'} />
+        <SafeAreaView style={[styles.recoveryContainer, { backgroundColor: theme.background }]}>
+          <Text style={[styles.recoveryTitle, { color: theme.text }]}>
+            {auth.membershipError
+              ? 'Não foi possível verificar a família'
+              : 'Conta ainda não vinculada'}
+          </Text>
+          <Text style={[styles.recoveryBody, { color: theme.textMuted }]}>
+            {auth.membershipError
+              ? auth.membershipError
+              : `A conta${auth.userEmail ? ` (${auth.userEmail})` : ''} ainda não está vinculada a uma família no Baby Tracker.`}
+          </Text>
+          <Pressable
+            onPress={() => {
+              void auth.retryMembership();
+            }}
+            accessibilityRole="button"
+            style={[
+              styles.recoveryButton,
+              { backgroundColor: theme.primary, marginBottom: SPACING.sm },
+            ]}
+          >
+            <Text style={[styles.recoveryButtonText, { color: theme.primaryText }]}>
+              Tentar novamente
+            </Text>
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              void auth.signOut();
+            }}
+            accessibilityRole="button"
+            style={[
+              styles.recoveryButton,
+              {
+                backgroundColor: theme.surface,
+                borderColor: theme.border,
+                borderWidth: 1,
+              },
+            ]}
+          >
+            <Text style={[styles.recoveryButtonText, { color: theme.text }]}>
+              Sair da conta
+            </Text>
+          </Pressable>
+        </SafeAreaView>
       </>
     );
   }
@@ -223,13 +320,16 @@ function AppShell() {
           contentStyle: { backgroundColor: theme.background },
         }}
       >
-        <Stack.Screen name="(tabs)" options={{ navigationBarHidden: true }} />
-        <Stack.Screen name="welcome" />
-        <Stack.Screen name="log" options={{ presentation: 'modal' }} />
-        <Stack.Screen name="event/[id]" />
-        <Stack.Screen name="handoff" />
-        <Stack.Screen name="settings" />
-        <Stack.Screen name="backup" />
+        <Stack.Protected guard={auth.status === 'authenticated'}>
+          <Stack.Screen name="(tabs)" options={{ navigationBarHidden: true }} />
+          <Stack.Screen name="welcome" />
+          <Stack.Screen name="log" options={{ presentation: 'modal' }} />
+          <Stack.Screen name="event/[id]" />
+          <Stack.Screen name="handoff" />
+          <Stack.Screen name="settings" />
+          <Stack.Screen name="backup" />
+        </Stack.Protected>
+        <Stack.Screen name="login" />
       </Stack>
     </>
   );
@@ -261,7 +361,9 @@ export default function RootLayout() {
     <SafeAreaProvider>
       <DatabaseProvider>
         <ThemeProvider>
-          <AppShell />
+          <AuthProvider>
+            <AppShell />
+          </AuthProvider>
         </ThemeProvider>
       </DatabaseProvider>
     </SafeAreaProvider>
@@ -269,6 +371,15 @@ export default function RootLayout() {
 }
 
 const styles = StyleSheet.create({
+  loadingContainer: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: SPACING.sm,
+  },
+  loadingText: {
+    ...TYPOGRAPHY.body,
+  },
   recoveryContainer: {
     flex: 1,
     padding: SPACING.lg,

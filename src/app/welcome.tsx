@@ -1,6 +1,6 @@
 import { DateInput } from '@/ui/components/DateInput';
 import { useRouter } from 'expo-router';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Image,
   KeyboardAvoidingView,
@@ -15,9 +15,11 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useDatabase } from '@/db/DatabaseContext';
 import type { VolumeUnit } from '@/db/types';
+import { useAuth } from '@/features/auth/AuthContext';
 import {
   createCaregiver,
   createChild,
+  listCaregivers,
   setHouseholdSetting,
 } from '@/features/children/childrenService';
 import { ValidationError } from '@/features/common/errors';
@@ -27,6 +29,7 @@ import { useTheme } from '@/ui/ThemeContext';
 
 export default function WelcomeScreen() {
   const { db, writeQueue } = useDatabase();
+  const { membership } = useAuth();
   const { theme } = useTheme();
   const router = useRouter();
 
@@ -34,9 +37,24 @@ export default function WelcomeScreen() {
   const [childName, setChildName] = useState('');
   const [birthDate, setBirthDate] = useState('');
   const [caregiversInput, setCaregiversInput] = useState('');
+  const [hasExistingCaregivers, setHasExistingCaregivers] = useState(false);
   const [unit, setUnit] = useState<VolumeUnit>('ml');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    listCaregivers(db).then((rows) => {
+      if (active) {
+        setHasExistingCaregivers(rows.length > 0);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [db]);
+
+  const hideManualCaregivers = Boolean(membership) || hasExistingCaregivers;
 
   const handleCompleteSetup = async () => {
     if (saving) return;
@@ -50,14 +68,16 @@ export default function WelcomeScreen() {
       });
       await setHouseholdSetting(db, writeQueue, 'default_volume_unit', unit);
 
-      const caregiverNames = caregiversInput
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      for (let i = 0; i < caregiverNames.length; i += 1) {
-        const cg = await createCaregiver(db, writeQueue, caregiverNames[i]);
-        if (i === 0) {
-          await setHouseholdSetting(db, writeQueue, 'active_caregiver_id', cg.id);
+      if (!hideManualCaregivers) {
+        const caregiverNames = caregiversInput
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        for (let i = 0; i < caregiverNames.length; i += 1) {
+          const cg = await createCaregiver(db, writeQueue, caregiverNames[i]);
+          if (i === 0) {
+            await setHouseholdSetting(db, writeQueue, 'active_caregiver_id', cg.id);
+          }
         }
       }
 
@@ -197,24 +217,28 @@ export default function WelcomeScreen() {
                 ]}
               />
 
-              <Text style={[styles.label, { color: theme.text }]}>
-                {ptBR.welcome.caregiversLabel}
-              </Text>
-              <TextInput
-                accessibilityLabel={ptBR.welcome.caregiversLabel}
-                value={caregiversInput}
-                onChangeText={setCaregiversInput}
-                placeholder={ptBR.welcome.caregiversPlaceholder}
-                placeholderTextColor={theme.textMuted}
-                style={[
-                  styles.input,
-                  {
-                    backgroundColor: theme.surface,
-                    color: theme.text,
-                    borderColor: theme.border,
-                  },
-                ]}
-              />
+              {!hideManualCaregivers ? (
+                <>
+                  <Text style={[styles.label, { color: theme.text }]}>
+                    {ptBR.welcome.caregiversLabel}
+                  </Text>
+                  <TextInput
+                    accessibilityLabel={ptBR.welcome.caregiversLabel}
+                    value={caregiversInput}
+                    onChangeText={setCaregiversInput}
+                    placeholder={ptBR.welcome.caregiversPlaceholder}
+                    placeholderTextColor={theme.textMuted}
+                    style={[
+                      styles.input,
+                      {
+                        backgroundColor: theme.surface,
+                        color: theme.text,
+                        borderColor: theme.border,
+                      },
+                    ]}
+                  />
+                </>
+              ) : null}
 
               {error ? (
                 <Text style={[styles.error, { color: theme.danger }]}>{error}</Text>

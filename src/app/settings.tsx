@@ -18,6 +18,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useDatabase } from '@/db/DatabaseContext';
 import { LATEST_SCHEMA_VERSION } from '@/db/migrations';
 import type { ActivityCode, CaregiverRow, ChildRow, ThemeMode, VolumeUnit } from '@/db/types';
+import { useAuth } from '@/features/auth/AuthContext';
 import {
   createCaregiver,
   createChild,
@@ -51,6 +52,7 @@ import { useTheme } from '@/ui/ThemeContext';
 
 export default function SettingsScreen() {
   const { db, writeQueue, dataVersion } = useDatabase();
+  const { membership, isOfflineFallback, signOut } = useAuth();
   const { theme, themeMode, setThemeMode } = useTheme();
   const router = useRouter();
 
@@ -123,8 +125,27 @@ export default function SettingsScreen() {
   const handleAddCaregiver = async () => {
     if (!newCaregiverName.trim()) return;
     const cg = await createCaregiver(db, writeQueue, newCaregiverName);
-    await setHouseholdSetting(db, writeQueue, 'active_caregiver_id', cg.id);
+    if (!membership) {
+      await setHouseholdSetting(db, writeQueue, 'active_caregiver_id', cg.id);
+    }
     setNewCaregiverName('');
+  };
+
+  const handleConfirmSignOut = () => {
+    Alert.alert(
+      'Sair da conta?',
+      'Os registros salvos neste aparelho serão preservados, mas você precisará entrar novamente para acessar o aplicativo.',
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Sair da conta',
+          style: 'destructive',
+          onPress: () => {
+            void signOut();
+          },
+        },
+      ],
+    );
   };
 
   const handleToggleShortcutPin = async (code: ActivityCode) => {
@@ -211,6 +232,45 @@ export default function SettingsScreen() {
         {statusMessage ? (
           <View style={[styles.statusBox, { backgroundColor: theme.surfaceSubtle, borderColor: theme.border }]}>
             <Text style={[styles.statusText, { color: theme.text }]}>{statusMessage}</Text>
+          </View>
+        ) : null}
+
+        {membership ? (
+          <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+            <Text style={[styles.cardTitle, { color: theme.text }]}>Conta e família</Text>
+            <Text style={[styles.accountFamilyName, { color: theme.text }]}>
+              {membership.householdName}
+            </Text>
+            <Text style={[styles.cardSub, { color: theme.textMuted }]}>
+              {membership.email ?? 'E-mail não informado'}
+            </Text>
+            <View
+              style={[
+                styles.caregiverTag,
+                { backgroundColor: theme.peachBg, borderColor: theme.peach },
+              ]}
+            >
+              <Ionicons name="person-circle-outline" size={18} color={theme.peach} />
+              <Text style={[styles.caregiverTagText, { color: theme.text }]}>
+                Registrando como: {membership.caregiverName}
+              </Text>
+            </View>
+            {isOfflineFallback ? (
+              <Text style={[styles.offlineNote, { color: theme.textMuted }]}>
+                Modo offline: usando vínculo salvo neste aparelho.
+              </Text>
+            ) : null}
+            <Pressable
+              onPress={handleConfirmSignOut}
+              accessibilityRole="button"
+              style={[
+                styles.signOutBtn,
+                { backgroundColor: theme.dangerBg, borderColor: theme.danger },
+              ]}
+            >
+              <Ionicons name="log-out-outline" size={18} color={theme.danger} />
+              <Text style={[styles.signOutText, { color: theme.danger }]}>Sair da conta</Text>
+            </Pressable>
           </View>
         ) : null}
 
@@ -392,31 +452,43 @@ export default function SettingsScreen() {
             </Pressable>
             {caregivers.map((cg) => {
               const selected = activeCaregiverId === cg.id;
+              const isLinkedSelf = membership?.caregiverId === cg.id;
               return (
                 <View key={cg.id} style={styles.caregiverChipWrap}>
                   <Pressable
                     onPress={() => setHouseholdSetting(db, writeQueue, 'active_caregiver_id', cg.id)}
                     accessibilityRole="button"
+                    accessibilityState={{ selected }}
                     style={[
                       styles.chip,
                       {
-                        backgroundColor: selected ? theme.primary : theme.background,
-                        borderColor: selected ? theme.primary : theme.border,
+                        backgroundColor: selected
+                          ? theme.primary
+                          : isLinkedSelf
+                            ? theme.peachBg
+                            : theme.background,
+                        borderColor: selected
+                          ? theme.primary
+                          : isLinkedSelf
+                            ? theme.peach
+                            : theme.border,
                       },
                     ]}
                   >
                     <Text style={[styles.chipText, { color: selected ? theme.primaryText : theme.text }]}>
-                      {cg.display_name}
+                      {isLinkedSelf ? `${cg.display_name} (você)` : cg.display_name}
                     </Text>
                   </Pressable>
-                  <Pressable
-                    onPress={() => deleteCaregiver(db, writeQueue, cg.id)}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Remover ${cg.display_name} da lista de cuidadores`}
-                    style={styles.iconBtn}
-                  >
-                    <Ionicons name="close-circle-outline" size={18} color={theme.danger} />
-                  </Pressable>
+                  {!isLinkedSelf ? (
+                    <Pressable
+                      onPress={() => deleteCaregiver(db, writeQueue, cg.id)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Remover ${cg.display_name} da lista de cuidadores`}
+                      style={styles.iconBtn}
+                    >
+                      <Ionicons name="close-circle-outline" size={18} color={theme.danger} />
+                    </Pressable>
+                  ) : null}
                 </View>
               );
             })}
@@ -643,6 +715,43 @@ const styles = StyleSheet.create({
   },
   cardTitle: { ...TYPOGRAPHY.subheading, marginBottom: SPACING.xs },
   cardSub: { ...TYPOGRAPHY.caption, marginBottom: SPACING.sm },
+  accountFamilyName: {
+    ...TYPOGRAPHY.bodyMedium,
+    fontFamily: FONT_FAMILY.bold,
+  },
+  caregiverTag: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  caregiverTagText: {
+    ...TYPOGRAPHY.caption,
+    fontFamily: FONT_FAMILY.bold,
+  },
+  offlineNote: {
+    ...TYPOGRAPHY.caption,
+    marginTop: SPACING.xs,
+  },
+  signOutBtn: {
+    minHeight: 48,
+    borderRadius: 12,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: SPACING.md,
+    marginTop: SPACING.md,
+  },
+  signOutText: {
+    ...TYPOGRAPHY.bodyMedium,
+    fontFamily: FONT_FAMILY.bold,
+  },
   primaryBtn: {
     minHeight: 48,
     borderRadius: 12,

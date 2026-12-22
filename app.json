@@ -32,7 +32,8 @@
       "expo-sharing",
       "expo-localization",
       "expo-status-bar",
-      "expo-splash-screen"
+      "expo-splash-screen",
+      "expo-secure-store"
     ]
   }
 }
