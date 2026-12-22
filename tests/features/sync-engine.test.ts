@@ -1,3 +1,4 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { migrateDatabase } from '@/db/migrate';
@@ -16,9 +17,12 @@ import {
 } from '@/features/logging/loggingService';
 import {
   countPendingOutbox,
+  countUnattemptedOutbox,
+  getFirstFailedOutbox,
   listOpenConflicts,
   listPendingOutbox,
 } from '@/features/sync/outboxRepository';
+import { createSupabaseSyncGateway } from '@/features/sync/supabaseSyncGateway';
 import {
   getSyncStatusSummary,
   pullRemoteChanges,
@@ -580,6 +584,374 @@ describe('Offline outbox, sync engine, and conflict resolution', () => {
       expect(receivedSinceIso).toBe('2026-12-21T10:00:00.000Z');
       expect(await getEventById(db, eventToDeleteId)).toBeNull();
       expect(await getEventById(db, eventToKeepId)).not.toBeNull();
+    } finally {
+      raw.close();
+    }
+  });
+
+  it('marks event as failed with detailed last_error when pushEvent fails repeatedly without hanging or looping', async () => {
+    const { raw, db, wq } = await setupSyncDb();
+    try {
+      const child = await createChild(db, wq, {
+        displayName: 'Helena',
+        reportingTimezone: 'America/Sao_Paulo',
+      });
+      const firstEvent = await logVolumeEvent(db, wq, {
+        childId: child.id,
+        activityCode: 'bottle',
+        amount: 120,
+        unit: 'ml',
+        startAt: '2026-12-21T03:00:00.000Z',
+      });
+      await logDiaper(db, wq, {
+        childId: child.id,
+        type: 'wet',
+        startAt: '2026-12-21T03:30:00.000Z',
+      });
+
+      let pushEventCalls = 0;
+      const failingMock = createMockGateway({
+        async pushEvent(): Promise<PushEventRemoteResult> {
+          pushEventCalls += 1;
+          throw new Error('[23503] insert or update on table "events" violates foreign key constraint');
+        },
+      });
+
+      const versionBeforeSync = wq.getVersion();
+
+      const firstRun = await runFullSync(db, wq, failingMock.gateway, HOUSEHOLD_ID);
+      expect(firstRun.abortedByError).toBe(true);
+      expect(firstRun.isNetworkError).toBe(false);
+      expect(firstRun.pushedCount).toBe(2); // child + child_preferences succeeded before event
+      expect(firstRun.pendingCount).toBe(2); // two events still pending/failed
+      expect(firstRun.lastError).toContain('23503');
+      expect(pushEventCalls).toBe(1);
+      // Outbox status bookkeeping and empty pull must not bump dataVersion
+      expect(wq.getVersion()).toBe(versionBeforeSync);
+
+      const failedAfterFirst = await getFirstFailedOutbox(db);
+      expect(failedAfterFirst).not.toBeNull();
+      expect(failedAfterFirst?.entity_id).toBe(firstEvent.id);
+      expect(failedAfterFirst?.status).toBe('failed');
+      expect(failedAfterFirst?.attempts).toBe(1);
+      expect(failedAfterFirst?.last_error).toContain('23503');
+      expect(await countUnattemptedOutbox(db)).toBe(1);
+
+      const secondRun = await runFullSync(db, wq, failingMock.gateway, HOUSEHOLD_ID);
+      expect(secondRun.abortedByError).toBe(true);
+      expect(secondRun.pushedCount).toBe(0);
+      expect(secondRun.pendingCount).toBe(2);
+      expect(pushEventCalls).toBe(2);
+      expect(wq.getVersion()).toBe(versionBeforeSync);
+
+      const failedAfterSecond = await getFirstFailedOutbox(db);
+      expect(failedAfterSecond?.entity_id).toBe(firstEvent.id);
+      expect(failedAfterSecond?.status).toBe('failed');
+      expect(failedAfterSecond?.attempts).toBe(2);
+      expect(failedAfterSecond?.last_error).toContain('23503');
+    } finally {
+      raw.close();
+    }
+  });
+
+  it('aborts a stalled remote pushEvent via timeout instead of freezing in syncing state', async () => {
+    const { raw, db, wq } = await setupSyncDb();
+    try {
+      const child = await createChild(db, wq, {
+        displayName: 'Helena',
+        reportingTimezone: 'UTC',
+      });
+      await logDiaper(db, wq, {
+        childId: child.id,
+        type: 'dirty',
+        startAt: '2026-12-21T04:00:00.000Z',
+      });
+
+      const stalledMock = createMockGateway({
+        pushEvent(): Promise<PushEventRemoteResult> {
+          return new Promise<PushEventRemoteResult>(() => {});
+        },
+      });
+
+      const res = await runFullSync(db, wq, stalledMock.gateway, HOUSEHOLD_ID, undefined, {
+        timeoutMs: 40,
+      });
+
+      expect(res.abortedByError).toBe(true);
+      expect(res.isNetworkError).toBe(true);
+      expect(res.lastError).toContain('demorou');
+
+      const failedRow = await getFirstFailedOutbox(db);
+      expect(failedRow?.status).toBe('failed');
+      expect(failedRow?.attempts).toBe(1);
+      expect(failedRow?.last_error).toContain('demorou');
+    } finally {
+      raw.close();
+    }
+  });
+
+  it('sends exact snake_case RPC arguments with nulls and booleans to sync_push_event and propagates Postgres errors', async () => {
+    let capturedFn = '';
+    let capturedArgs: Record<string, unknown> | null = null;
+    let mockRpcResult: { data: unknown; error: unknown } = {
+      data: { status: 'applied', revision: 1, updated_at: '2026-12-21T05:00:00+00:00' },
+      error: null,
+    };
+
+    const fakeClient = {
+      rpc(fn: string, args: Record<string, unknown>) {
+        capturedFn = fn;
+        capturedArgs = args;
+        return Promise.resolve(mockRpcResult);
+      },
+    } as unknown as SupabaseClient;
+
+    const gateway = createSupabaseSyncGateway(fakeClient, { timeoutMs: 500 });
+
+    const res = await gateway.pushEvent(HOUSEHOLD_ID, {
+      operationId: 'op-rpc-1',
+      action: 'upsert',
+      baseRevision: null,
+      force: false,
+      event: {
+        id: 'ev-rpc-1',
+        child_id: 'child-rpc-1',
+        caregiver_id: '',
+        activity_code: 'diaper',
+        start_at: '2026-12-21T05:00:00.000Z',
+        end_at: '',
+        status: 'completed',
+        recorded_timezone: 'America/Sao_Paulo',
+        note: '',
+        revision: 1,
+        last_operation_id: 'op-rpc-1',
+        created_at: '2026-12-21T05:00:00.000Z',
+        updated_at: '2026-12-21T05:00:00.000Z',
+      },
+      segments: [],
+      volume: null,
+      diaper: {
+        event_id: 'ev-rpc-1',
+        is_wet: 1,
+        is_dirty: 0,
+      },
+    });
+
+    expect(res.status).toBe('applied');
+    expect(capturedFn).toBe('sync_push_event');
+    expect(capturedArgs).toEqual({
+      p_household_id: HOUSEHOLD_ID,
+      p_operation_id: 'op-rpc-1',
+      p_action: 'upsert',
+      p_base_revision: null,
+      p_force: false,
+      p_event: {
+        id: 'ev-rpc-1',
+        child_id: 'child-rpc-1',
+        caregiver_id: null,
+        activity_code: 'diaper',
+        start_at: '2026-12-21T05:00:00.000Z',
+        end_at: null,
+        status: 'completed',
+        recorded_timezone: 'America/Sao_Paulo',
+        note: null,
+        created_at: '2026-12-21T05:00:00.000Z',
+        updated_at: '2026-12-21T05:00:00.000Z',
+      },
+      p_segments: [],
+      p_volume: null,
+      p_diaper: {
+        event_id: 'ev-rpc-1',
+        is_wet: true,
+        is_dirty: false,
+      },
+    });
+
+    mockRpcResult = {
+      data: null,
+      error: {
+        code: '42501',
+        message: 'new row violates row-level security policy',
+        details: 'Failing row contains (events).',
+        hint: 'Check household membership',
+      },
+    };
+
+    await expect(
+      gateway.pushEvent(HOUSEHOLD_ID, {
+        operationId: 'op-rpc-2',
+        action: 'upsert',
+        baseRevision: null,
+        force: false,
+        event: {
+          id: 'ev-rpc-2',
+          child_id: 'child-rpc-1',
+          caregiver_id: null,
+          activity_code: 'note',
+          start_at: '2026-12-21T05:05:00.000Z',
+          end_at: null,
+          status: 'completed',
+          recorded_timezone: 'UTC',
+          note: 'Teste RLS',
+          revision: 1,
+          last_operation_id: 'op-rpc-2',
+          created_at: '2026-12-21T05:05:00.000Z',
+          updated_at: '2026-12-21T05:05:00.000Z',
+        },
+        segments: [],
+        volume: null,
+        diaper: null,
+      }),
+    ).rejects.toThrow('[42501] — new row violates row-level security policy');
+  });
+
+  it('self-heals missing child FK (23503 events_child_id_fkey) by pushing child and preferences before retrying pushEvent once', async () => {
+    const { raw, db, wq } = await setupSyncDb();
+    try {
+      const child = await createChild(db, wq, {
+        displayName: 'Helena',
+        reportingTimezone: 'America/Sao_Paulo',
+      });
+      // Simulate a child that already existed locally before outbox tracking
+      await db.runAsync('DELETE FROM sync_outbox');
+
+      const bottle = await logVolumeEvent(db, wq, {
+        childId: child.id,
+        activityCode: 'bottle',
+        amount: 110,
+        unit: 'ml',
+        startAt: '2026-12-21T06:00:00.000Z',
+      });
+      expect(await countPendingOutbox(db)).toBe(1);
+
+      const callOrder: string[] = [];
+      let pushedPrefsCount = 0;
+      let eventAttempts = 0;
+
+      const recoveryMock = createMockGateway({
+        async pushChild(_hid, pushedChild) {
+          callOrder.push(`pushChild:${pushedChild.id}`);
+        },
+        async pushChildPreferences(_hid, childId, prefs) {
+          callOrder.push(`pushChildPreferences:${childId}`);
+          pushedPrefsCount = prefs.length;
+        },
+        async pushEvent(_hid, input): Promise<PushEventRemoteResult> {
+          eventAttempts += 1;
+          callOrder.push(`pushEvent:${eventAttempts}:${input.event.id}`);
+          if (eventAttempts === 1) {
+            throw new Error(
+              '[23503] — insert or update on table "events" violates foreign key constraint "events_child_id_fkey"',
+            );
+          }
+          return { status: 'applied', revision: 1 };
+        },
+      });
+
+      const res = await pushPendingOutbox(db, wq, recoveryMock.gateway, HOUSEHOLD_ID);
+      expect(res.abortedByError).toBe(false);
+      expect(res.pushedCount).toBe(1);
+      expect(await countPendingOutbox(db)).toBe(0);
+      expect(pushedPrefsCount).toBeGreaterThan(0);
+      expect(callOrder).toEqual([
+        `pushEvent:1:${bottle.id}`,
+        `pushChild:${child.id}`,
+        `pushChildPreferences:${child.id}`,
+        `pushEvent:2:${bottle.id}`,
+      ]);
+    } finally {
+      raw.close();
+    }
+  });
+
+  it('self-heals missing caregiver FK (23503 events_caregiver_id_fkey) with local caregiver or null fallback and caps retries at 1', async () => {
+    const { raw, db, wq } = await setupSyncDb();
+    try {
+      const child = await createChild(db, wq, {
+        displayName: 'Helena',
+        reportingTimezone: 'UTC',
+      });
+      const caregiver = await createCaregiver(db, wq, 'Ana');
+      await db.runAsync('DELETE FROM sync_outbox');
+
+      await logDiaper(db, wq, {
+        childId: child.id,
+        type: 'wet',
+        caregiverId: caregiver.id,
+        startAt: '2026-12-21T07:00:00.000Z',
+      });
+
+      const pushedCaregivers: string[] = [];
+      let attempts = 0;
+      const cgRecoveryMock = createMockGateway({
+        async pushCaregiver(_hid, cg) {
+          pushedCaregivers.push(cg.id);
+        },
+        async pushEvent(): Promise<PushEventRemoteResult> {
+          attempts += 1;
+          if (attempts === 1) {
+            throw new Error(
+              '[23503] — insert or update on table "events" violates foreign key constraint "events_caregiver_id_fkey"',
+            );
+          }
+          return { status: 'applied', revision: 1 };
+        },
+      });
+
+      const res1 = await pushPendingOutbox(db, wq, cgRecoveryMock.gateway, HOUSEHOLD_ID);
+      expect(res1.abortedByError).toBe(false);
+      expect(pushedCaregivers).toEqual([caregiver.id]);
+      expect(await countPendingOutbox(db)).toBe(0);
+
+      // Now simulate an outbox event referencing a caregiver deleted locally -> retry with caregiver_id: null
+      await logNote(db, wq, {
+        childId: child.id,
+        caregiverId: caregiver.id,
+        note: 'Nota com cuidador removido',
+        startAt: '2026-12-21T07:30:00.000Z',
+      });
+      await db.runAsync('DELETE FROM caregivers WHERE id = ?', [caregiver.id]);
+
+      const receivedCaregiverIds: Array<string | null> = [];
+      let orphanAttempts = 0;
+      const orphanCgMock = createMockGateway({
+        async pushEvent(_hid, input): Promise<PushEventRemoteResult> {
+          orphanAttempts += 1;
+          receivedCaregiverIds.push(input.event.caregiver_id);
+          if (orphanAttempts === 1) {
+            throw new Error(
+              '[23503] — insert or update on table "events" violates foreign key constraint "events_caregiver_id_fkey"',
+            );
+          }
+          return { status: 'applied', revision: 1 };
+        },
+      });
+
+      const res2 = await pushPendingOutbox(db, wq, orphanCgMock.gateway, HOUSEHOLD_ID);
+      expect(res2.abortedByError).toBe(false);
+      expect(receivedCaregiverIds).toEqual([caregiver.id, null]);
+      expect(await countPendingOutbox(db)).toBe(0);
+
+      // Cap retries at 1 when FK error persists
+      await logNote(db, wq, {
+        childId: child.id,
+        note: 'Nota com FK persistente',
+        startAt: '2026-12-21T08:00:00.000Z',
+      });
+
+      let persistentCalls = 0;
+      const persistentFkMock = createMockGateway({
+        async pushEvent(): Promise<PushEventRemoteResult> {
+          persistentCalls += 1;
+          throw new Error(
+            '[23503] — insert or update on table "events" violates foreign key constraint "events_child_id_fkey"',
+          );
+        },
+      });
+
+      const res3 = await pushPendingOutbox(db, wq, persistentFkMock.gateway, HOUSEHOLD_ID);
+      expect(res3.abortedByError).toBe(true);
+      expect(persistentCalls).toBe(2); // 1 initial attempt + at most 1 retry
     } finally {
       raw.close();
     }

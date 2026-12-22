@@ -1,6 +1,6 @@
 import { DateInput } from '@/ui/components/DateInput';
 import { useRouter } from 'expo-router';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Image,
   KeyboardAvoidingView,
@@ -20,6 +20,7 @@ import {
   createCaregiver,
   createChild,
   listCaregivers,
+  listChildren,
   setHouseholdSetting,
 } from '@/features/children/childrenService';
 import { ValidationError } from '@/features/common/errors';
@@ -28,7 +29,7 @@ import { FONT_FAMILY, SPACING, TYPOGRAPHY } from '@/ui/theme';
 import { useTheme } from '@/ui/ThemeContext';
 
 export default function WelcomeScreen() {
-  const { db, writeQueue } = useDatabase();
+  const { db, writeQueue, dataVersion } = useDatabase();
   const { membership } = useAuth();
   const { theme } = useTheme();
   const router = useRouter();
@@ -41,18 +42,21 @@ export default function WelcomeScreen() {
   const [unit, setUnit] = useState<VolumeUnit>('ml');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const submittingLocalSetupRef = useRef(false);
 
   useEffect(() => {
     let active = true;
-    listCaregivers(db).then((rows) => {
-      if (active) {
-        setHasExistingCaregivers(rows.length > 0);
+    Promise.all([listCaregivers(db), listChildren(db)]).then(([caregiverRows, childRows]) => {
+      if (!active) return;
+      setHasExistingCaregivers(caregiverRows.length > 0);
+      if (childRows.length > 0 && !submittingLocalSetupRef.current) {
+        router.replace('/(tabs)');
       }
     });
     return () => {
       active = false;
     };
-  }, [db]);
+  }, [db, dataVersion, router]);
 
   const hideManualCaregivers = Boolean(membership) || hasExistingCaregivers;
 
@@ -60,6 +64,7 @@ export default function WelcomeScreen() {
     if (saving) return;
     setError(null);
     setSaving(true);
+    submittingLocalSetupRef.current = true;
     try {
       const child = await createChild(db, writeQueue, {
         displayName: childName,
@@ -84,6 +89,7 @@ export default function WelcomeScreen() {
       await setHouseholdSetting(db, writeQueue, 'selected_child_id', child.id);
       router.replace('/(tabs)');
     } catch (err) {
+      submittingLocalSetupRef.current = false;
       if (err instanceof ValidationError) {
         setError(err.message);
       } else {

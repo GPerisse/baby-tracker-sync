@@ -32,6 +32,7 @@ import {
   switchNursingSide,
 } from '@/features/logging/loggingService';
 import { formatRelativeTime } from '@/features/time/timezone';
+import { useSync } from '@/features/sync/SyncContext';
 import { ptBR } from '@/i18n/ptBR';
 import { ActiveNursingCard, SleepStatusCard } from '@/ui/components/ActiveTimerCard';
 import { ChildSelectorModal } from '@/ui/components/ChildSelectorModal';
@@ -43,12 +44,14 @@ import {
 import { LastActivityRow } from '@/ui/components/LastActivityRow';
 import { QuickActionTile } from '@/ui/components/QuickActionTile';
 import { ScreenHeader } from '@/ui/components/ScreenHeader';
+import { SyncStatusBar } from '@/ui/components/SyncStatusBar';
 import { UndoBanner } from '@/ui/components/UndoBanner';
 import { FONT_FAMILY, SPACING, TYPOGRAPHY } from '@/ui/theme';
 import { useTheme } from '@/ui/ThemeContext';
 
 export default function TodayScreen() {
   const { db, writeQueue, dataVersion } = useDatabase();
+  const sync = useSync();
   const { theme } = useTheme();
   const router = useRouter();
 
@@ -93,8 +96,11 @@ export default function TodayScreen() {
     const allChildren = await listChildren(db);
     setChildrenList(allChildren);
     if (allChildren.length === 0) {
+      setSnapshot(null);
       setLoaded(true);
-      router.replace('/welcome');
+      if (sync.initialSyncCompleted) {
+        router.replace('/welcome');
+      }
       return;
     }
 
@@ -110,7 +116,7 @@ export default function TodayScreen() {
     const snap = await getTodaySnapshot(db, targetChildId);
     setSnapshot(snap);
     setLoaded(true);
-  }, [db, router]);
+  }, [db, router, sync.initialSyncCompleted]);
 
   useEffect(() => {
     loadData();
@@ -124,10 +130,13 @@ export default function TodayScreen() {
   );
 
   if (!loaded || !snapshot) {
+    const waitingInitialSync = loaded && childrenList.length === 0 && !sync.initialSyncCompleted;
     return (
       <SafeAreaView style={[styles.safe, { backgroundColor: theme.background }]}>
         <View style={styles.loadingWrap}>
-          <Text style={[styles.loadingText, { color: theme.textMuted }]}>Carregando…</Text>
+          <Text style={[styles.loadingText, { color: theme.textMuted }]}>
+            {waitingInitialSync ? 'Sincronizando dados da família…' : 'Carregando…'}
+          </Text>
         </View>
       </SafeAreaView>
     );
@@ -316,6 +325,8 @@ export default function TodayScreen() {
             onPressChild={() => setChildModalOpen(true)}
             onPressSettings={() => router.push('/settings')}
           />
+
+          <SyncStatusBar timeZone={child.reporting_timezone} />
 
           {errorBanner ? (
             <View style={[styles.errorBox, { backgroundColor: theme.dangerBg, borderColor: theme.danger }]}>

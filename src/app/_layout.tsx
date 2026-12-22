@@ -12,6 +12,7 @@ import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from 'rea
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { DatabaseProvider, useDatabase } from '@/db/DatabaseContext';
 import { AuthProvider, useAuth } from '@/features/auth/AuthContext';
+import { SyncProvider } from '@/features/sync/SyncContext';
 import { restoreFromPayload, type HouseholdBackupPayload } from '@/platform/backupService';
 import { cleanupTemporaryExports } from '@/platform/fileTransfer';
 import { reconcileReminders, replaceReminderSchedules } from '@/platform/remindersService';
@@ -328,6 +329,7 @@ function AppShell() {
           <Stack.Screen name="handoff" />
           <Stack.Screen name="settings" />
           <Stack.Screen name="backup" />
+          <Stack.Screen name="conflicts" />
         </Stack.Protected>
         <Stack.Screen name="login" />
       </Stack>
@@ -362,7 +364,9 @@ export default function RootLayout() {
       <DatabaseProvider>
         <ThemeProvider>
           <AuthProvider>
-            <AppShell />
+            <SyncProvider>
+              <AppShell />
+            </SyncProvider>
           </AuthProvider>
         </ThemeProvider>
       </DatabaseProvider>

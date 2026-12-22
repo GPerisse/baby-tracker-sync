@@ -35,6 +35,15 @@ import {
   type ChildShortcutPreference,
 } from '@/features/children/childrenService';
 import { ValidationError } from '@/features/common/errors';
+import { getFirstFailedOutbox } from '@/features/sync/outboxRepository';
+import { useSync } from '@/features/sync/SyncContext';
+import { formatSyncStatusLabel } from '@/features/sync/syncFormatters';
+import {
+  formatClockTime,
+  formatDateInput,
+  getDeviceTimeZone,
+  getLocalDateKey,
+} from '@/features/time/timezone';
 import { ptBR } from '@/i18n/ptBR';
 import {
   createReminder,
@@ -53,6 +62,7 @@ import { useTheme } from '@/ui/ThemeContext';
 export default function SettingsScreen() {
   const { db, writeQueue, dataVersion } = useDatabase();
   const { membership, isOfflineFallback, signOut } = useAuth();
+  const sync = useSync();
   const { theme, themeMode, setThemeMode } = useTheme();
   const router = useRouter();
 
@@ -72,15 +82,17 @@ export default function SettingsScreen() {
   const [newReminderActivity, setNewReminderActivity] = useState<ActivityCode>('bottle');
   const [newReminderGeneric, setNewReminderGeneric] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [failedOutboxError, setFailedOutboxError] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
-    const [allChildren, sel, cgs, settings, rems, perm] = await Promise.all([
+    const [allChildren, sel, cgs, settings, rems, perm, failedOutbox] = await Promise.all([
       listChildren(db),
       getSelectedChild(db),
       listCaregivers(db),
       getHouseholdSettings(db),
       listReminders(db),
       getReminderPermissionState(),
+      getFirstFailedOutbox(db),
     ]);
     setChildrenList(allChildren);
     setSelectedChildState(sel);
@@ -88,6 +100,12 @@ export default function SettingsScreen() {
     setActiveCaregiverId(settings.active_caregiver_id);
     setReminders(rems);
     setPermissionState(perm);
+    setFailedOutboxError(
+      failedOutbox
+        ? failedOutbox.last_error ??
+            'Alguns registros falharam ao sincronizar. Tente novamente em instantes.'
+        : null,
+    );
 
     if (sel) {
       setEditChildName(sel.display_name);
@@ -106,6 +124,31 @@ export default function SettingsScreen() {
       loadAll();
     }, [loadAll]),
   );
+
+  useEffect(() => {
+    let cancelled = false;
+    void getFirstFailedOutbox(db)
+      .then((failedOutbox) => {
+        if (cancelled) return;
+        setFailedOutboxError(
+          failedOutbox
+            ? failedOutbox.last_error ??
+                'Alguns registros falharam ao sincronizar. Tente novamente em instantes.'
+            : null,
+        );
+      })
+      .catch((err) => {
+        if (typeof __DEV__ !== 'undefined' && __DEV__) {
+          console.warn('[Sync]', 'Falha ao consultar pendências com erro:', err);
+        }
+        if (!cancelled) {
+          setFailedOutboxError(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [db, dataVersion, sync.pendingCount, sync.state]);
 
   const handleAddChild = async () => {
     if (!newChildName.trim()) return;
@@ -223,6 +266,19 @@ export default function SettingsScreen() {
 
   const appVersion = Constants.expoConfig?.version ?? '1.0.0';
   const androidVersionCode = Constants.expoConfig?.android?.versionCode ?? 1;
+  const activeTimeZone = selectedChild?.reporting_timezone ?? getDeviceTimeZone();
+  const formattedSyncStatus = formatSyncStatusLabel({
+    state: sync.state,
+    pendingCount: sync.pendingCount,
+    openConflictCount: sync.openConflictCount,
+    lastSyncAt: sync.lastSyncAt,
+    timeZone: activeTimeZone,
+  });
+  const lastSyncDisplay = sync.lastSyncAt
+    ? `${formatDateInput(getLocalDateKey(sync.lastSyncAt, activeTimeZone))} às ${formatClockTime(sync.lastSyncAt, activeTimeZone)}`
+    : 'Ainda não sincronizado';
+  const syncErrorMessage =
+    sync.lastError ?? (sync.pendingCount > 0 ? failedOutboxError : null);
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: theme.background }]}>
@@ -260,6 +316,70 @@ export default function SettingsScreen() {
                 Modo offline: usando vínculo salvo neste aparelho.
               </Text>
             ) : null}
+
+            <View
+              style={[
+                styles.syncSummaryBox,
+                { backgroundColor: theme.background, borderColor: theme.border },
+              ]}
+            >
+              <Text style={[styles.syncSummaryLine, { color: theme.text }]}>
+                Status: {formattedSyncStatus.text}
+              </Text>
+              {syncErrorMessage ? (
+                <Text
+                  accessibilityRole="alert"
+                  style={[styles.syncSummaryError, { color: theme.danger }]}
+                >
+                  {syncErrorMessage}
+                </Text>
+              ) : null}
+              <Text style={[styles.syncSummaryMeta, { color: theme.textMuted }]}>
+                Última sincronização: {lastSyncDisplay}
+              </Text>
+              <Text style={[styles.syncSummaryMeta, { color: theme.textMuted }]}>
+                Pendências locais: {sync.pendingCount}
+              </Text>
+            </View>
+
+            <Pressable
+              onPress={() => {
+                void sync.syncNow();
+              }}
+              disabled={sync.state === 'syncing'}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: sync.state === 'syncing' }}
+              style={[
+                styles.syncActionBtn,
+                {
+                  backgroundColor: theme.background,
+                  borderColor: theme.primary,
+                  opacity: sync.state === 'syncing' ? 0.6 : 1,
+                },
+              ]}
+            >
+              <Ionicons name="sync-outline" size={18} color={theme.primary} />
+              <Text style={[styles.syncActionText, { color: theme.primary }]}>
+                {sync.state === 'syncing' ? 'Sincronizando…' : 'Sincronizar agora'}
+              </Text>
+            </Pressable>
+
+            {sync.openConflictCount > 0 ? (
+              <Pressable
+                onPress={() => router.push('/conflicts')}
+                accessibilityRole="button"
+                style={[
+                  styles.conflictActionBtn,
+                  { backgroundColor: theme.dangerBg, borderColor: theme.danger },
+                ]}
+              >
+                <Ionicons name="alert-circle-outline" size={18} color={theme.danger} />
+                <Text style={[styles.signOutText, { color: theme.danger }]}>
+                  Resolver conflitos ({sync.openConflictCount})
+                </Text>
+              </Pressable>
+            ) : null}
+
             <Pressable
               onPress={handleConfirmSignOut}
               accessibilityRole="button"
@@ -736,6 +856,50 @@ const styles = StyleSheet.create({
   offlineNote: {
     ...TYPOGRAPHY.caption,
     marginTop: SPACING.xs,
+  },
+  syncSummaryBox: {
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: SPACING.sm,
+    marginTop: SPACING.md,
+    gap: 2,
+  },
+  syncSummaryLine: {
+    ...TYPOGRAPHY.caption,
+    fontFamily: FONT_FAMILY.bold,
+  },
+  syncSummaryError: {
+    ...TYPOGRAPHY.caption,
+    marginTop: 2,
+  },
+  syncSummaryMeta: {
+    ...TYPOGRAPHY.caption,
+  },
+  syncActionBtn: {
+    minHeight: 48,
+    borderRadius: 12,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: SPACING.md,
+    marginTop: SPACING.sm,
+  },
+  syncActionText: {
+    ...TYPOGRAPHY.bodyMedium,
+    fontFamily: FONT_FAMILY.bold,
+  },
+  conflictActionBtn: {
+    minHeight: 48,
+    borderRadius: 12,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: SPACING.md,
+    marginTop: SPACING.sm,
   },
   signOutBtn: {
     minHeight: 48,

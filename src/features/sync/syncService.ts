@@ -31,6 +31,7 @@ import {
   markOutboxFailed,
   recordSyncConflict,
 } from './outboxRepository';
+import { DEFAULT_SYNC_TIMEOUT_MS, SyncTimeoutError } from './supabaseSyncGateway';
 import {
   normalizeNullableUtcIso,
   normalizeUtcIso,
@@ -41,6 +42,10 @@ import {
   type SyncRemoteGateway,
   type SyncStatusSummary,
 } from './syncTypes';
+
+export interface SyncRunOptions {
+  timeoutMs?: number;
+}
 
 const VALID_ACTIVITIES: readonly ActivityCode[] = [
   'bottle',
@@ -62,11 +67,100 @@ function assertHouseholdId(householdId: string): string {
   return trimmed;
 }
 
+function isErrorRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function logDevSyncWarning(context: string, detail: unknown): void {
+  if (typeof __DEV__ !== 'undefined' && __DEV__) {
+    console.warn('[Sync]', context, detail);
+  }
+}
+
+function extractDetailedErrorMessage(error: unknown): string | null {
+  if (error instanceof Error) {
+    const trimmed = error.message.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (isErrorRecord(error)) {
+    const parts: string[] = [];
+    if (typeof error.code === 'string' && error.code.trim()) {
+      parts.push(`[${error.code.trim()}]`);
+    }
+    if (typeof error.message === 'string' && error.message.trim()) {
+      parts.push(error.message.trim());
+    }
+    if (typeof error.details === 'string' && error.details.trim()) {
+      parts.push(error.details.trim());
+    }
+    if (typeof error.hint === 'string' && error.hint.trim()) {
+      parts.push(`Dica: ${error.hint.trim()}`);
+    }
+    return parts.length > 0 ? parts.join(' — ') : null;
+  }
+  if (typeof error === 'string' && error.trim()) {
+    return error.trim();
+  }
+  return null;
+}
+
 function toFriendlySyncError(error: unknown): string {
+  if (error instanceof SyncTimeoutError) {
+    return 'A sincronização demorou demais para responder. Verifique sua conexão e tente novamente.';
+  }
   if (isNetworkAuthError(error)) {
     return 'Sem conexão com a internet. Os registros serão enviados automaticamente assim que a rede voltar.';
   }
+  const detail = extractDetailedErrorMessage(error);
+  if (detail) {
+    return `Não foi possível sincronizar: ${detail}`;
+  }
   return 'Não foi possível sincronizar este registro agora. Nova tentativa será feita em breve.';
+}
+
+function runWithTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new SyncTimeoutError(label, timeoutMs));
+    }, timeoutMs);
+
+    operation.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err: unknown) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function wrapGatewayWithTimeout(
+  gateway: SyncRemoteGateway,
+  timeoutMs: number,
+): SyncRemoteGateway {
+  return {
+    pushChild: (hid, child) =>
+      runWithTimeout(gateway.pushChild(hid, child), timeoutMs, 'pushChild'),
+    pushChildPreferences: (hid, childId, preferences) =>
+      runWithTimeout(
+        gateway.pushChildPreferences(hid, childId, preferences),
+        timeoutMs,
+        'pushChildPreferences',
+      ),
+    pushCaregiver: (hid, caregiver, action) =>
+      runWithTimeout(gateway.pushCaregiver(hid, caregiver, action), timeoutMs, 'pushCaregiver'),
+    pushEvent: (hid, input) =>
+      runWithTimeout(gateway.pushEvent(hid, input), timeoutMs, 'pushEvent'),
+    pullHouseholdData: (hid, sinceIso) =>
+      runWithTimeout(gateway.pullHouseholdData(hid, sinceIso), timeoutMs, 'pullHouseholdData'),
+  };
 }
 
 function getOutboxPriority(row: SyncOutboxRow): number {
@@ -321,19 +415,107 @@ async function upsertSettingInTx(
   );
 }
 
+type ForeignKeyDependency = 'child' | 'caregiver';
+
+function detectMissingForeignKey(error: unknown): ForeignKeyDependency | null {
+  const detail = extractDetailedErrorMessage(error)?.toLowerCase() ?? '';
+  const code =
+    isErrorRecord(error) && typeof error.code === 'string'
+      ? error.code.trim()
+      : '';
+  const isFkError = code === '23503' || detail.includes('23503');
+
+  if (detail.includes('events_child_id_fkey') || (isFkError && detail.includes('child_id'))) {
+    return 'child';
+  }
+  if (
+    detail.includes('events_caregiver_id_fkey') ||
+    (isFkError && detail.includes('caregiver_id'))
+  ) {
+    return 'caregiver';
+  }
+  return null;
+}
+
+async function pushEventWithDependencyRecovery(
+  db: SqliteExecutor,
+  timedGateway: SyncRemoteGateway,
+  householdId: string,
+  input: {
+    operationId: string;
+    action: 'upsert' | 'delete';
+    baseRevision: number | null;
+    force: boolean;
+    event: EventRow;
+    segments: NursingSegmentRow[];
+    volume: VolumeEntryRow | null;
+    diaper: DiaperEntryRow | null;
+  },
+): Promise<Awaited<ReturnType<SyncRemoteGateway['pushEvent']>>> {
+  try {
+    return await timedGateway.pushEvent(householdId, input);
+  } catch (err) {
+    const missingDep = detectMissingForeignKey(err);
+    if (!missingDep) {
+      throw err;
+    }
+
+    if (missingDep === 'child') {
+      const child = await db.getFirstAsync<ChildRow>('SELECT * FROM children WHERE id = ?', [
+        input.event.child_id,
+      ]);
+      if (!child) {
+        throw err;
+      }
+      const prefs = await db.getAllAsync<ChildPreferenceRow>(
+        'SELECT * FROM child_preferences WHERE child_id = ? ORDER BY sort_order ASC, activity_code ASC',
+        [child.id],
+      );
+      await timedGateway.pushChild(householdId, child);
+      await timedGateway.pushChildPreferences(householdId, child.id, prefs);
+      return await timedGateway.pushEvent(householdId, input);
+    }
+
+    if (missingDep === 'caregiver' && input.event.caregiver_id) {
+      const caregiver = await db.getFirstAsync<CaregiverRow>(
+        'SELECT * FROM caregivers WHERE id = ?',
+        [input.event.caregiver_id],
+      );
+      if (caregiver) {
+        await timedGateway.pushCaregiver(householdId, caregiver, 'upsert');
+        return await timedGateway.pushEvent(householdId, input);
+      }
+      return await timedGateway.pushEvent(householdId, {
+        ...input,
+        event: {
+          ...input.event,
+          caregiver_id: null,
+        },
+      });
+    }
+
+    throw err;
+  }
+}
+
 export async function pushPendingOutbox(
   db: SqliteExecutor,
   writeQueue: WriteQueue,
   gateway: SyncRemoteGateway,
   householdId: string,
   deps: DomainDeps = defaultDomainDeps,
+  options?: SyncRunOptions,
 ): Promise<{
   pushedCount: number;
   conflictCount: number;
   abortedByError: boolean;
   lastError: string | null;
+  isNetworkError: boolean;
 }> {
   const hid = assertHouseholdId(householdId);
+  const timeoutMs =
+    options?.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_SYNC_TIMEOUT_MS;
+  const timedGateway = wrapGatewayWithTimeout(gateway, timeoutMs);
   const rawQueue = await listPendingOutbox(db);
 
   const orderedQueue = rawQueue
@@ -351,34 +533,43 @@ export async function pushPendingOutbox(
     try {
       if (item.entity_type === 'caregiver') {
         const caregiver = JSON.parse(item.payload_json) as CaregiverRow;
-        await gateway.pushCaregiver(hid, caregiver, item.action);
-        await writeQueue.enqueue(async () => {
-          await db.withTransactionAsync(async () => {
-            await markOutboxDone(db, item.operation_id);
-          });
-        });
+        await timedGateway.pushCaregiver(hid, caregiver, item.action);
+        await writeQueue.enqueue(
+          async () => {
+            await db.withTransactionAsync(async () => {
+              await markOutboxDone(db, item.operation_id);
+            });
+          },
+          { notify: false },
+        );
         pushedCount += 1;
       } else if (item.entity_type === 'child') {
         const child = JSON.parse(item.payload_json) as ChildRow;
-        await gateway.pushChild(hid, child);
-        await writeQueue.enqueue(async () => {
-          await db.withTransactionAsync(async () => {
-            await markOutboxDone(db, item.operation_id);
-          });
-        });
+        await timedGateway.pushChild(hid, child);
+        await writeQueue.enqueue(
+          async () => {
+            await db.withTransactionAsync(async () => {
+              await markOutboxDone(db, item.operation_id);
+            });
+          },
+          { notify: false },
+        );
         pushedCount += 1;
       } else if (item.entity_type === 'child_preferences') {
         const parsed = JSON.parse(item.payload_json) as SyncedChildPreferencesPayload;
-        await gateway.pushChildPreferences(hid, parsed.childId, parsed.preferences);
-        await writeQueue.enqueue(async () => {
-          await db.withTransactionAsync(async () => {
-            await markOutboxDone(db, item.operation_id);
-          });
-        });
+        await timedGateway.pushChildPreferences(hid, parsed.childId, parsed.preferences);
+        await writeQueue.enqueue(
+          async () => {
+            await db.withTransactionAsync(async () => {
+              await markOutboxDone(db, item.operation_id);
+            });
+          },
+          { notify: false },
+        );
         pushedCount += 1;
       } else if (item.entity_type === 'event') {
         const bundle = parseEventBundleJson(item.payload_json);
-        const result = await gateway.pushEvent(hid, {
+        const result = await pushEventWithDependencyRecovery(db, timedGateway, hid, {
           operationId: item.operation_id,
           action: item.action,
           baseRevision: item.base_revision,
@@ -390,23 +581,26 @@ export async function pushPendingOutbox(
         });
 
         if (result.status === 'applied' || result.status === 'duplicate') {
-          await writeQueue.enqueue(async () => {
-            await db.withTransactionAsync(async () => {
-              if (item.action === 'upsert') {
-                const updatedIso = result.updatedAt
-                  ? normalizeUtcIso(result.updatedAt)
-                  : null;
-                await db.runAsync(
-                  `UPDATE events
-                   SET revision = ?,
-                       updated_at = COALESCE(?, updated_at)
-                   WHERE id = ?`,
-                  [result.revision, updatedIso, bundle.event.id],
-                );
-              }
-              await markOutboxDone(db, item.operation_id);
-            });
-          });
+          await writeQueue.enqueue(
+            async () => {
+              await db.withTransactionAsync(async () => {
+                if (item.action === 'upsert') {
+                  const updatedIso = result.updatedAt
+                    ? normalizeUtcIso(result.updatedAt)
+                    : null;
+                  await db.runAsync(
+                    `UPDATE events
+                     SET revision = ?,
+                         updated_at = COALESCE(?, updated_at)
+                     WHERE id = ?`,
+                    [result.revision, updatedIso, bundle.event.id],
+                  );
+                }
+                await markOutboxDone(db, item.operation_id);
+              });
+            },
+            { notify: false },
+          );
           pushedCount += 1;
         } else if (result.status === 'conflict') {
           const normalizedRemote = normalizeEventBundle(result.remote);
@@ -444,17 +638,26 @@ export async function pushPendingOutbox(
         }
       }
     } catch (err) {
+      const networkErr = isNetworkAuthError(err);
       const friendlyMsg = toFriendlySyncError(err);
-      await writeQueue.enqueue(async () => {
-        await db.withTransactionAsync(async () => {
-          await markOutboxFailed(db, item.operation_id, friendlyMsg, nowIso);
-        });
-      });
+      logDevSyncWarning(
+        `pushPendingOutbox falhou em ${item.entity_type} (${item.action}):`,
+        extractDetailedErrorMessage(err) ?? friendlyMsg,
+      );
+      await writeQueue.enqueue(
+        async () => {
+          await db.withTransactionAsync(async () => {
+            await markOutboxFailed(db, item.operation_id, friendlyMsg, nowIso);
+          });
+        },
+        { notify: false },
+      );
       return {
         pushedCount,
         conflictCount,
         abortedByError: true,
         lastError: friendlyMsg,
+        isNetworkError: networkErr,
       };
     }
   }
@@ -464,6 +667,7 @@ export async function pushPendingOutbox(
     conflictCount,
     abortedByError: false,
     lastError: null,
+    isNetworkError: false,
   };
 }
 
@@ -502,8 +706,12 @@ export async function pullRemoteChanges(
   gateway: SyncRemoteGateway,
   householdId: string,
   deps: DomainDeps = defaultDomainDeps,
+  options?: SyncRunOptions,
 ): Promise<{ pulledCount: number; conflictCount: number; cursorAt: string }> {
   const hid = assertHouseholdId(householdId);
+  const timeoutMs =
+    options?.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_SYNC_TIMEOUT_MS;
+  const timedGateway = wrapGatewayWithTimeout(gateway, timeoutMs);
 
   const cursorRows = await db.getAllAsync<{ key: string; value: string }>(
     "SELECT key, value FROM household_settings WHERE key IN ('sync_cursor_at', 'sync_household_id')",
@@ -513,7 +721,7 @@ export async function pullRemoteChanges(
   const storedCursor = cursorMap.get('sync_cursor_at')?.trim() || null;
   const sinceIso = storedHouseholdId === hid && storedCursor ? storedCursor : null;
 
-  const snapshot = await gateway.pullHouseholdData(hid, sinceIso);
+  const snapshot = await timedGateway.pullHouseholdData(hid, sinceIso);
   const nowIso = deps.clock().toISOString();
   const fetchedAt = normalizeUtcIso(snapshot.fetchedAt || nowIso);
 
@@ -533,8 +741,9 @@ export async function pullRemoteChanges(
   let pulledCount = 0;
   let conflictCount = 0;
 
-  await writeQueue.enqueue(async () => {
-    await db.withTransactionAsync(async () => {
+  await writeQueue.enqueue(
+    async () => {
+      await db.withTransactionAsync(async () => {
       const outboxRows = await db.getAllAsync<SyncOutboxRow>('SELECT * FROM sync_outbox');
       const openConflictRows = await db.getAllAsync<SyncConflictRow>(
         "SELECT * FROM sync_conflicts WHERE status = 'open'",
@@ -790,8 +999,13 @@ export async function pullRemoteChanges(
       await upsertSettingInTx(db, 'sync_cursor_at', fetchedAt);
       await upsertSettingInTx(db, 'last_sync_at', nowIso);
       await upsertSettingInTx(db, 'sync_household_id', hid);
-    });
-  });
+      });
+      if (pulledCount > 0 || conflictCount > 0) {
+        writeQueue.notifyChange();
+      }
+    },
+    { notify: false },
+  );
 
   return {
     pulledCount,
@@ -824,6 +1038,7 @@ export async function runFullSync(
   gateway: SyncRemoteGateway,
   householdId: string,
   deps: DomainDeps = defaultDomainDeps,
+  options?: SyncRunOptions,
 ): Promise<FullSyncResult> {
   const existingRun = activeFullSyncByDb.get(db);
   if (existingRun) {
@@ -832,17 +1047,21 @@ export async function runFullSync(
 
   const runPromise = (async (): Promise<FullSyncResult> => {
     const hid = assertHouseholdId(householdId);
-    const pushRes = await pushPendingOutbox(db, writeQueue, gateway, hid, deps);
+    const pushRes = await pushPendingOutbox(db, writeQueue, gateway, hid, deps, options);
 
     let pulledCount = 0;
     if (!pushRes.abortedByError) {
-      const pullRes = await pullRemoteChanges(db, writeQueue, gateway, hid, deps);
+      const pullRes = await pullRemoteChanges(db, writeQueue, gateway, hid, deps, options);
       pulledCount = pullRes.pulledCount;
-    } else {
+    } else if (!pushRes.isNetworkError) {
       try {
-        const pullRes = await pullRemoteChanges(db, writeQueue, gateway, hid, deps);
+        const pullRes = await pullRemoteChanges(db, writeQueue, gateway, hid, deps, options);
         pulledCount = pullRes.pulledCount;
-      } catch {
+      } catch (pullErr) {
+        logDevSyncWarning(
+          'pullRemoteChanges falhou após erro no push:',
+          extractDetailedErrorMessage(pullErr) ?? pullErr,
+        );
         pulledCount = 0;
       }
     }
@@ -854,6 +1073,9 @@ export async function runFullSync(
       conflictCount: summary.openConflictCount,
       pendingCount: summary.pendingCount,
       lastSyncAt: summary.lastSyncAt,
+      abortedByError: pushRes.abortedByError,
+      lastError: pushRes.lastError,
+      isNetworkError: pushRes.isNetworkError,
     };
   })();
 
@@ -875,8 +1097,12 @@ export async function resolveEventConflict(
   conflictId: string,
   choice: 'keep_local' | 'keep_remote',
   deps: DomainDeps = defaultDomainDeps,
+  options?: SyncRunOptions,
 ): Promise<void> {
   const hid = assertHouseholdId(householdId);
+  const timeoutMs =
+    options?.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_SYNC_TIMEOUT_MS;
+  const timedGateway = wrapGatewayWithTimeout(gateway, timeoutMs);
   const conflict = await db.getFirstAsync<SyncConflictRow>(
     'SELECT * FROM sync_conflicts WHERE id = ?',
     [conflictId],
@@ -925,7 +1151,7 @@ export async function resolveEventConflict(
   const forceOperationId = deps.uuid();
 
   try {
-    const pushResult = await gateway.pushEvent(hid, {
+    const pushResult = await pushEventWithDependencyRecovery(db, timedGateway, hid, {
       operationId: forceOperationId,
       action: localAction,
       baseRevision: conflict.remote_revision,

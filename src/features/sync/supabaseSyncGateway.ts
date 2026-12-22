@@ -40,8 +40,97 @@ const VALID_VOLUME_UNITS: readonly VolumeUnit[] = ['ml', 'fl_oz'];
 const VALID_SIDES: readonly NursingSide[] = ['left', 'right'];
 const VALID_EVENT_STATUSES: readonly EventStatus[] = ['active', 'completed'];
 
+export const DEFAULT_SYNC_TIMEOUT_MS = 15_000;
+
+export class SyncTimeoutError extends Error {
+  readonly code = 'REQUEST_TIMEOUT';
+
+  constructor(label: string, timeoutMs: number) {
+    super(`Tempo limite excedido na sincronização (${label}, ${Math.ceil(timeoutMs / 1000)}s).`);
+    this.name = 'SyncTimeoutError';
+  }
+}
+
+class SupabaseSyncError extends Error {
+  readonly code?: string;
+  readonly status?: number;
+
+  constructor(
+    message: string,
+    options?: { name?: string; code?: string; status?: number },
+  ) {
+    super(message);
+    this.name = options?.name || 'SupabaseSyncError';
+    this.code = options?.code;
+    this.status = options?.status;
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
+}
+
+function toNullableTrimmedString(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function logDevSyncWarning(context: string, detail: unknown): void {
+  if (typeof __DEV__ !== 'undefined' && __DEV__) {
+    console.warn('[Sync]', context, detail);
+  }
+}
+
+function formatSupabaseError(error: unknown, fallback: string): Error {
+  if (error instanceof SyncTimeoutError) {
+    return error;
+  }
+  if (isRecord(error)) {
+    const code = typeof error.code === 'string' && error.code.trim() ? error.code.trim() : undefined;
+    const status = typeof error.status === 'number' ? error.status : undefined;
+    const name = typeof error.name === 'string' && error.name.trim() ? error.name.trim() : undefined;
+    const parts: string[] = [];
+    if (code) parts.push(`[${code}]`);
+    if (typeof error.message === 'string' && error.message.trim()) {
+      parts.push(error.message.trim());
+    }
+    if (typeof error.details === 'string' && error.details.trim()) {
+      parts.push(error.details.trim());
+    }
+    if (typeof error.hint === 'string' && error.hint.trim()) {
+      parts.push(`Dica: ${error.hint.trim()}`);
+    }
+    const formatted = parts.join(' — ') || fallback;
+    return new SupabaseSyncError(formatted, { name, code, status });
+  }
+  if (error instanceof Error) {
+    return error;
+  }
+  return new Error(fallback);
+}
+
+function withGatewayTimeout<T>(
+  operation: PromiseLike<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new SyncTimeoutError(label, timeoutMs));
+    }, timeoutMs);
+
+    Promise.resolve(operation).then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err: unknown) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }
 
 function assertHouseholdId(householdId: string): string {
@@ -281,26 +370,42 @@ function parseRemoteConflictBundle(raw: unknown, fallbackEvent: EventRow): Synce
   };
 }
 
-export function createSupabaseSyncGateway(client: SupabaseClient): SyncRemoteGateway {
+export interface SupabaseSyncGatewayOptions {
+  timeoutMs?: number;
+}
+
+export function createSupabaseSyncGateway(
+  client: SupabaseClient,
+  options?: SupabaseSyncGatewayOptions,
+): SyncRemoteGateway {
+  const timeoutMs =
+    options?.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_SYNC_TIMEOUT_MS;
+
   return {
     async pushChild(householdId: string, child: ChildRow): Promise<void> {
       const hid = assertHouseholdId(householdId);
-      const { error } = await client.from('children').upsert(
-        {
-          id: child.id,
-          household_id: hid,
-          display_name: child.display_name,
-          birth_date: child.birth_date,
-          reporting_timezone: child.reporting_timezone,
-          preferred_volume_unit: child.preferred_volume_unit,
-          created_at: normalizeUtcIso(child.created_at),
-          updated_at: normalizeUtcIso(child.updated_at),
-          deleted_at: null,
-        },
-        { onConflict: 'id' },
+      const { error } = await withGatewayTimeout(
+        client.from('children').upsert(
+          {
+            id: child.id.trim(),
+            household_id: hid,
+            display_name: child.display_name.trim(),
+            birth_date: toNullableTrimmedString(child.birth_date),
+            reporting_timezone: toNullableTrimmedString(child.reporting_timezone) ?? 'UTC',
+            preferred_volume_unit: child.preferred_volume_unit,
+            created_at: normalizeUtcIso(child.created_at),
+            updated_at: normalizeUtcIso(child.updated_at),
+            deleted_at: null,
+          },
+          { onConflict: 'id' },
+        ),
+        timeoutMs,
+        'pushChild',
       );
       if (error) {
-        throw error;
+        const detailed = formatSupabaseError(error, 'Erro ao enviar perfil da criança.');
+        logDevSyncWarning('pushChild falhou:', detailed.message);
+        throw detailed;
       }
     },
 
@@ -316,20 +421,26 @@ export function createSupabaseSyncGateway(client: SupabaseClient): SyncRemoteGat
         .filter((pref) => pref.child_id === childId)
         .map((pref) => ({
           household_id: hid,
-          child_id: pref.child_id,
+          child_id: pref.child_id.trim(),
           activity_code: pref.activity_code,
           is_visible: pref.is_visible === 1,
           is_pinned: pref.is_pinned === 1,
-          sort_order: pref.sort_order,
+          sort_order: Math.trunc(pref.sort_order),
         }));
 
       if (rows.length === 0) return;
 
-      const { error } = await client
-        .from('child_preferences')
-        .upsert(rows, { onConflict: 'child_id,activity_code' });
+      const { error } = await withGatewayTimeout(
+        client
+          .from('child_preferences')
+          .upsert(rows, { onConflict: 'child_id,activity_code' }),
+        timeoutMs,
+        'pushChildPreferences',
+      );
       if (error) {
-        throw error;
+        const detailed = formatSupabaseError(error, 'Erro ao enviar preferências da criança.');
+        logDevSyncWarning('pushChildPreferences falhou:', detailed.message);
+        throw detailed;
       }
     },
 
@@ -341,30 +452,42 @@ export function createSupabaseSyncGateway(client: SupabaseClient): SyncRemoteGat
       const hid = assertHouseholdId(householdId);
       if (action === 'delete') {
         const deletedIso = new Date().toISOString();
-        const { error } = await client
-          .from('caregivers')
-          .update({ deleted_at: deletedIso, updated_at: deletedIso })
-          .eq('household_id', hid)
-          .eq('id', caregiver.id);
+        const { error } = await withGatewayTimeout(
+          client
+            .from('caregivers')
+            .update({ deleted_at: deletedIso, updated_at: deletedIso })
+            .eq('household_id', hid)
+            .eq('id', caregiver.id.trim()),
+          timeoutMs,
+          'pushCaregiver(delete)',
+        );
         if (error) {
-          throw error;
+          const detailed = formatSupabaseError(error, 'Erro ao remover cuidador na nuvem.');
+          logDevSyncWarning('pushCaregiver(delete) falhou:', detailed.message);
+          throw detailed;
         }
         return;
       }
 
-      const { error } = await client.from('caregivers').upsert(
-        {
-          id: caregiver.id,
-          household_id: hid,
-          display_name: caregiver.display_name,
-          created_at: normalizeUtcIso(caregiver.created_at),
-          updated_at: normalizeUtcIso(caregiver.updated_at),
-          deleted_at: null,
-        },
-        { onConflict: 'id' },
+      const { error } = await withGatewayTimeout(
+        client.from('caregivers').upsert(
+          {
+            id: caregiver.id.trim(),
+            household_id: hid,
+            display_name: caregiver.display_name.trim(),
+            created_at: normalizeUtcIso(caregiver.created_at),
+            updated_at: normalizeUtcIso(caregiver.updated_at),
+            deleted_at: null,
+          },
+          { onConflict: 'id' },
+        ),
+        timeoutMs,
+        'pushCaregiver(upsert)',
       );
       if (error) {
-        throw error;
+        const detailed = formatSupabaseError(error, 'Erro ao enviar cuidador para a nuvem.');
+        logDevSyncWarning('pushCaregiver(upsert) falhou:', detailed.message);
+        throw detailed;
       }
     },
 
@@ -376,54 +499,57 @@ export function createSupabaseSyncGateway(client: SupabaseClient): SyncRemoteGat
 
       const rpcArgs = {
         p_household_id: hid,
-        p_operation_id: input.operationId,
+        p_operation_id: input.operationId.trim(),
         p_action: input.action,
-        p_base_revision: input.baseRevision,
-        p_force: input.force,
+        p_base_revision: input.baseRevision ?? null,
+        p_force: Boolean(input.force),
         p_event: {
-          id: input.event.id,
-          household_id: hid,
-          child_id: input.event.child_id,
-          caregiver_id: input.event.caregiver_id,
+          id: input.event.id.trim(),
+          child_id: input.event.child_id.trim(),
+          caregiver_id: toNullableTrimmedString(input.event.caregiver_id),
           activity_code: input.event.activity_code,
           start_at: normalizeUtcIso(input.event.start_at),
           end_at: normalizeNullableUtcIso(input.event.end_at),
           status: input.event.status,
-          recorded_timezone: input.event.recorded_timezone,
-          note: input.event.note,
-          revision: input.event.revision,
-          last_operation_id: input.operationId,
+          recorded_timezone: toNullableTrimmedString(input.event.recorded_timezone) ?? 'UTC',
+          note: toNullableTrimmedString(input.event.note),
           created_at: normalizeUtcIso(input.event.created_at),
           updated_at: normalizeUtcIso(input.event.updated_at),
         },
         p_segments: input.segments.map((seg) => ({
-          id: seg.id,
-          event_id: seg.event_id,
+          id: seg.id.trim(),
+          event_id: seg.event_id.trim(),
           side: seg.side,
-          segment_index: seg.segment_index,
+          segment_index: Math.trunc(seg.segment_index),
           start_at: normalizeUtcIso(seg.start_at),
           end_at: normalizeNullableUtcIso(seg.end_at),
         })),
         p_volume: input.volume
           ? {
-              event_id: input.volume.event_id,
-              amount_ml: input.volume.amount_ml,
-              entered_amount: input.volume.entered_amount,
+              event_id: input.volume.event_id.trim(),
+              amount_ml: Number(input.volume.amount_ml),
+              entered_amount: Number(input.volume.entered_amount),
               entered_unit: input.volume.entered_unit,
             }
           : null,
         p_diaper: input.diaper
           ? {
-              event_id: input.diaper.event_id,
-              is_wet: input.diaper.is_wet === 1,
-              is_dirty: input.diaper.is_dirty === 1,
+              event_id: input.diaper.event_id.trim(),
+              is_wet: Boolean(input.diaper.is_wet),
+              is_dirty: Boolean(input.diaper.is_dirty),
             }
           : null,
       };
 
-      const { data, error } = await client.rpc('sync_push_event', rpcArgs);
+      const { data, error } = await withGatewayTimeout(
+        client.rpc('sync_push_event', rpcArgs),
+        timeoutMs,
+        'sync_push_event',
+      );
       if (error) {
-        throw error;
+        const detailed = formatSupabaseError(error, 'Erro na RPC sync_push_event.');
+        logDevSyncWarning('sync_push_event falhou:', detailed.message);
+        throw detailed;
       }
 
       const payload = Array.isArray(data) ? data[0] : data;
@@ -490,17 +616,37 @@ export function createSupabaseSyncGateway(client: SupabaseClient): SyncRemoteGat
         eventsQuery = eventsQuery.is('deleted_at', null);
       }
 
-      const [caregiversRes, childrenRes, prefsRes, eventsRes] = await Promise.all([
-        caregiversQuery.order('created_at', { ascending: true }),
-        childrenQuery.order('created_at', { ascending: true }),
-        prefsQuery.order('sort_order', { ascending: true }),
-        eventsQuery.order('start_at', { ascending: true }),
-      ]);
+      const [caregiversRes, childrenRes, prefsRes, eventsRes] = await withGatewayTimeout(
+        Promise.all([
+          caregiversQuery.order('created_at', { ascending: true }),
+          childrenQuery.order('created_at', { ascending: true }),
+          prefsQuery.order('sort_order', { ascending: true }),
+          eventsQuery.order('start_at', { ascending: true }),
+        ]),
+        timeoutMs,
+        'pullHouseholdData',
+      );
 
-      if (caregiversRes.error) throw caregiversRes.error;
-      if (childrenRes.error) throw childrenRes.error;
-      if (prefsRes.error) throw prefsRes.error;
-      if (eventsRes.error) throw eventsRes.error;
+      if (caregiversRes.error) {
+        const detailed = formatSupabaseError(caregiversRes.error, 'Erro ao baixar cuidadores.');
+        logDevSyncWarning('pullHouseholdData(caregivers) falhou:', detailed.message);
+        throw detailed;
+      }
+      if (childrenRes.error) {
+        const detailed = formatSupabaseError(childrenRes.error, 'Erro ao baixar crianças.');
+        logDevSyncWarning('pullHouseholdData(children) falhou:', detailed.message);
+        throw detailed;
+      }
+      if (prefsRes.error) {
+        const detailed = formatSupabaseError(prefsRes.error, 'Erro ao baixar preferências.');
+        logDevSyncWarning('pullHouseholdData(child_preferences) falhou:', detailed.message);
+        throw detailed;
+      }
+      if (eventsRes.error) {
+        const detailed = formatSupabaseError(eventsRes.error, 'Erro ao baixar eventos.');
+        logDevSyncWarning('pullHouseholdData(events) falhou:', detailed.message);
+        throw detailed;
+      }
 
       const caregivers = (Array.isArray(caregiversRes.data) ? caregiversRes.data : [])
         .map(parseRemoteCaregiver)
@@ -525,19 +671,35 @@ export function createSupabaseSyncGateway(client: SupabaseClient): SyncRemoteGat
 
       for (let offset = 0; offset < activeEventIds.length; offset += 400) {
         const batchIds = activeEventIds.slice(offset, offset + 400);
-        const [segRes, volRes, diaRes] = await Promise.all([
-          client
-            .from('nursing_segments')
-            .select('*')
-            .in('event_id', batchIds)
-            .order('segment_index', { ascending: true }),
-          client.from('volume_entries').select('*').in('event_id', batchIds),
-          client.from('diaper_entries').select('*').in('event_id', batchIds),
-        ]);
+        const [segRes, volRes, diaRes] = await withGatewayTimeout(
+          Promise.all([
+            client
+              .from('nursing_segments')
+              .select('*')
+              .in('event_id', batchIds)
+              .order('segment_index', { ascending: true }),
+            client.from('volume_entries').select('*').in('event_id', batchIds),
+            client.from('diaper_entries').select('*').in('event_id', batchIds),
+          ]),
+          timeoutMs,
+          'pullHouseholdData(details)',
+        );
 
-        if (segRes.error) throw segRes.error;
-        if (volRes.error) throw volRes.error;
-        if (diaRes.error) throw diaRes.error;
+        if (segRes.error) {
+          const detailed = formatSupabaseError(segRes.error, 'Erro ao baixar segmentos de mamada.');
+          logDevSyncWarning('pullHouseholdData(nursing_segments) falhou:', detailed.message);
+          throw detailed;
+        }
+        if (volRes.error) {
+          const detailed = formatSupabaseError(volRes.error, 'Erro ao baixar volumes.');
+          logDevSyncWarning('pullHouseholdData(volume_entries) falhou:', detailed.message);
+          throw detailed;
+        }
+        if (diaRes.error) {
+          const detailed = formatSupabaseError(diaRes.error, 'Erro ao baixar trocas de fralda.');
+          logDevSyncWarning('pullHouseholdData(diaper_entries) falhou:', detailed.message);
+          throw detailed;
+        }
 
         for (const rawSeg of Array.isArray(segRes.data) ? segRes.data : []) {
           const parsed = parseRemoteSegment(rawSeg);

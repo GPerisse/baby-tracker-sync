@@ -34,6 +34,7 @@ export async function enqueueOutboxEntry(
            base_revision = ?,
            payload_json = ?,
            status = 'pending',
+           attempts = 0,
            last_error = NULL,
            updated_at = ?
        WHERE operation_id = ?`,
@@ -58,6 +59,7 @@ export async function enqueueOutboxEntry(
       base_revision = excluded.base_revision,
       payload_json = excluded.payload_json,
       status = 'pending',
+      attempts = 0,
       last_error = NULL,
       updated_at = excluded.updated_at`,
     [
@@ -86,6 +88,22 @@ export async function countPendingOutbox(db: SqliteExecutor): Promise<number> {
     "SELECT COUNT(*) AS c FROM sync_outbox WHERE status IN ('pending', 'failed')",
   );
   return row?.c ?? 0;
+}
+
+export async function countUnattemptedOutbox(db: SqliteExecutor): Promise<number> {
+  const row = await db.getFirstAsync<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM sync_outbox WHERE status = 'pending' AND attempts = 0",
+  );
+  return row?.c ?? 0;
+}
+
+export async function getFirstFailedOutbox(db: SqliteExecutor): Promise<SyncOutboxRow | null> {
+  return await db.getFirstAsync<SyncOutboxRow>(
+    `SELECT * FROM sync_outbox
+     WHERE status = 'failed'
+     ORDER BY updated_at DESC, rowid DESC
+     LIMIT 1`,
+  );
 }
 
 export async function countOpenConflicts(db: SqliteExecutor): Promise<number> {

@@ -141,4 +141,7 @@ export interface FullSyncResult {
   conflictCount: number;
   pendingCount: number;
   lastSyncAt: string | null;
+  abortedByError?: boolean;
+  lastError?: string | null;
+  isNetworkError?: boolean;
 }
