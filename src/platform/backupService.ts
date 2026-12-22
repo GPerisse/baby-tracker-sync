@@ -167,6 +167,17 @@ async function insertPayloadIntoCleanDatabase(
   db: SqliteExecutor,
   tables: HouseholdBackupPayload['tables'],
 ): Promise<void> {
+  const syncTables = await db.getAllAsync<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('sync_conflicts', 'sync_outbox')",
+  );
+  const syncTableSet = new Set(syncTables.map((t) => t.name));
+  if (syncTableSet.has('sync_conflicts')) {
+    await db.runAsync('DELETE FROM sync_conflicts');
+  }
+  if (syncTableSet.has('sync_outbox')) {
+    await db.runAsync('DELETE FROM sync_outbox');
+  }
+
   await db.runAsync('DELETE FROM reminders');
   await db.runAsync('DELETE FROM diaper_entries');
   await db.runAsync('DELETE FROM volume_entries');
@@ -424,7 +435,8 @@ export async function commitStagedRestore(input: {
   // Wait for earlier writes, then keep the snapshot and replacement together in the queue.
   return writeQueue.enqueue(async () => {
     const state = await liveDb.getFirstAsync<{ user_version: number }>('PRAGMA user_version;');
-    if (state?.user_version !== LATEST_SCHEMA_VERSION) {
+    const localVersion = state?.user_version ?? 0;
+    if (localVersion < 1 || localVersion > LATEST_SCHEMA_VERSION) {
       throw new ArchiveValidationError('A versão do banco de dados local precisa ser compatível com a do backup.');
     }
     await liveDb.execAsync('PRAGMA foreign_keys = ON;');

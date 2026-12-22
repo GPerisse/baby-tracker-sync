@@ -79,48 +79,45 @@ describe('SQLite migrations and starter seed parity', () => {
 
     try {
       const realMigrationsDir = path.resolve(process.cwd(), 'src/db/migrations');
-      fs.copyFileSync(
-        path.join(realMigrationsDir, '001_initial.ts'),
-        path.join(migDir, '001_initial.ts'),
-      );
-      fs.copyFileSync(
-        path.join(realMigrationsDir, 'index.ts'),
-        path.join(migDir, 'index.ts'),
-      );
+      for (const file of fs.readdirSync(realMigrationsDir)) {
+        const srcFile = path.join(realMigrationsDir, file);
+        if (fs.statSync(srcFile).isFile()) {
+          fs.copyFileSync(srcFile, path.join(migDir, file));
+        }
+      }
+
+      const nextV1 = LATEST_SCHEMA_VERSION + 1;
+      const nextV2 = LATEST_SCHEMA_VERSION + 2;
+      const pad3 = (n: number) => String(n).padStart(3, '0');
 
       fs.writeFileSync(
-        path.join(migDir, '002_care_journal.ts'),
-        `export const MIGRATION_002_CARE_JOURNAL_SQL = \`
+        path.join(migDir, `${pad3(nextV1)}_care_journal.ts`),
+        `export const MIGRATION_${pad3(nextV1)}_CARE_JOURNAL_SQL = \`
           CREATE TABLE care_journal (
             id TEXT PRIMARY KEY NOT NULL,
             child_id TEXT NOT NULL REFERENCES children(id) ON DELETE CASCADE,
             title TEXT NOT NULL
           );
         \`;
-        export const migration002 = { version: 2, name: '002_care_journal', upSql: MIGRATION_002_CARE_JOURNAL_SQL };
+        export const migrationCareJournal = { version: ${nextV1}, name: '${pad3(nextV1)}_care_journal', upSql: MIGRATION_${pad3(nextV1)}_CARE_JOURNAL_SQL };
         `,
         'utf8',
       );
 
-      // 010 vs 003 check: write 003 depending on care_journal created in 002
       fs.writeFileSync(
-        path.join(migDir, '003_care_journal_idx.ts'),
-        `export const MIGRATION_003_CARE_JOURNAL_IDX_SQL = \`
+        path.join(migDir, `${pad3(nextV2)}_care_journal_idx.ts`),
+        `export const MIGRATION_${pad3(nextV2)}_CARE_JOURNAL_IDX_SQL = \`
           ALTER TABLE care_journal ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
           CREATE INDEX idx_care_journal_child ON care_journal (child_id, pinned DESC);
         \`;
-        export const migration003 = { version: 3, name: '003_care_journal_idx', upSql: MIGRATION_003_CARE_JOURNAL_IDX_SQL };
+        export const migrationCareJournalIdx = { version: ${nextV2}, name: '${pad3(nextV2)}_care_journal_idx', upSql: MIGRATION_${pad3(nextV2)}_CARE_JOURNAL_IDX_SQL };
         `,
         'utf8',
       );
 
       const discovered = discoverMigrations(migDir);
-      expect(discovered.map((m) => m.version)).toEqual([1, 2, 3]);
-      expect(discovered.map((m) => m.filename)).toEqual([
-        '001_initial.ts',
-        '002_care_journal.ts',
-        '003_care_journal_idx.ts',
-      ]);
+      expect(discovered.map((m) => m.version)).toEqual([1, 2, nextV1, nextV2]);
+      expect(discovered.some((m) => m.filename === 'index.ts')).toBe(false);
 
       const summary = buildStarterDatabase({
         migrationsDir: migDir,
@@ -128,7 +125,7 @@ describe('SQLite migrations and starter seed parity', () => {
         rootDir: tmpDir,
       });
       expect(summary.integrity_check).toBe('ok');
-      expect(summary.schemaVersion).toBe(3);
+      expect(summary.schemaVersion).toBe(nextV2);
       expect(summary.activityTypes).toBe(6);
 
       // Parity check against migrating an in-memory DB step by step from migrateDatabase + pending migrations
@@ -139,7 +136,7 @@ describe('SQLite migrations and starter seed parity', () => {
         const baseRes = await migrateDatabase(memExec);
         expect(baseRes).toEqual({ status: 'ready', version: LATEST_SCHEMA_VERSION });
 
-        applyMigrationsToDatabase(memRaw, discovered.slice(1));
+        applyMigrationsToDatabase(memRaw, discovered.slice(LATEST_SCHEMA_VERSION));
 
         const builtSchema = builtRaw
           .prepare(
@@ -154,20 +151,20 @@ describe('SQLite migrations and starter seed parity', () => {
 
         expect(builtSchema).toEqual(memSchema);
         const memVersion = memRaw.prepare('PRAGMA user_version;').get() as { user_version: number };
-        expect(memVersion.user_version).toBe(3);
+        expect(memVersion.user_version).toBe(nextV2);
       } finally {
         builtRaw.close();
         memRaw.close();
       }
 
       // Non-consecutive version gap must be rejected
-      fs.unlinkSync(path.join(migDir, '002_care_journal.ts'));
+      fs.unlinkSync(path.join(migDir, `${pad3(nextV1)}_care_journal.ts`));
       expect(() => discoverMigrations(migDir)).toThrow(/consecutive/);
 
       // Empty SQL must be rejected
       fs.writeFileSync(
-        path.join(migDir, '002_empty.ts'),
-        'export const MIGRATION_002_EMPTY_SQL = `   `;',
+        path.join(migDir, `${pad3(nextV1)}_empty.ts`),
+        `export const MIGRATION_${pad3(nextV1)}_EMPTY_SQL = \`   \`;`,
         'utf8',
       );
       expect(() => discoverMigrations(migDir)).toThrow(/non-empty/);

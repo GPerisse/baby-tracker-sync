@@ -11,6 +11,8 @@ import type {
 import type { WriteQueue } from '@/db/writeQueue';
 import { defaultDomainDeps, type DomainDeps } from '@/features/common/clock';
 import { ConflictError, NotFoundError, ValidationError } from '@/features/common/errors';
+import { enqueueOutboxEntry } from '@/features/sync/outboxRepository';
+import type { SyncedEventBundle } from '@/features/sync/syncTypes';
 import { toCanonicalMl } from '@/features/units/volume';
 
 export interface NursingSessionResult {
@@ -50,6 +52,10 @@ function assertEndNotBeforeStart(startIso: string, endIso: string, field = 'endA
       field,
     );
   }
+}
+
+function serializeEventBundle(bundle: SyncedEventBundle): string {
+  return JSON.stringify(bundle);
 }
 
 export async function startSleep(
@@ -104,6 +110,20 @@ export async function startSleep(
 
       const created = await db.getFirstAsync<EventRow>('SELECT * FROM events WHERE id = ?', [id]);
       if (!created) throw new Error('Não foi possível carregar o registro de sono.');
+      await enqueueOutboxEntry(db, {
+        operationId: opId,
+        entityType: 'event',
+        entityId: created.id,
+        action: 'upsert',
+        baseRevision: null,
+        payloadJson: serializeEventBundle({
+          event: created,
+          segments: [],
+          volume: null,
+          diaper: null,
+        }),
+        nowIso,
+      });
       return created;
     });
   });
@@ -139,6 +159,7 @@ export async function stopSleep(
       }
 
       assertEndNotBeforeStart(existing.start_at, endAt);
+      const previousRevision = existing.revision;
       const opId = input.operationId ?? deps.uuid();
 
       await db.runAsync(
@@ -152,6 +173,20 @@ export async function stopSleep(
         input.eventId,
       ]);
       if (!updated) throw new NotFoundError('EVENT_NOT_FOUND', 'Registro de sono não encontrado.');
+      await enqueueOutboxEntry(db, {
+        operationId: opId,
+        entityType: 'event',
+        entityId: updated.id,
+        action: 'upsert',
+        baseRevision: previousRevision,
+        payloadJson: serializeEventBundle({
+          event: updated,
+          segments: [],
+          volume: null,
+          diaper: null,
+        }),
+        nowIso,
+      });
       return updated;
     });
   });
@@ -228,6 +263,20 @@ export async function startNursing(
         [eventId],
       );
       if (!event) throw new Error('Não foi possível carregar a mamada iniciada.');
+      await enqueueOutboxEntry(db, {
+        operationId: opId,
+        entityType: 'event',
+        entityId: event.id,
+        action: 'upsert',
+        baseRevision: null,
+        payloadJson: serializeEventBundle({
+          event,
+          segments,
+          volume: null,
+          diaper: null,
+        }),
+        nowIso,
+      });
       return { event, segments };
     });
   });
@@ -297,6 +346,7 @@ export async function switchNursingSide(
 
       assertEndNotBeforeStart(openSegment.start_at, transitionAt, 'transitionAt');
 
+      const previousRevision = event.revision;
       const nextSide: NursingSide = openSegment.side === 'left' ? 'right' : 'left';
       const nextSegmentId = input.nextSegmentId ?? deps.uuid();
       const opId = input.operationId ?? deps.uuid();
@@ -327,6 +377,20 @@ export async function switchNursingSide(
         [input.eventId],
       );
       if (!updatedEvent) throw new Error('Não foi possível carregar a mamada atualizada.');
+      await enqueueOutboxEntry(db, {
+        operationId: opId,
+        entityType: 'event',
+        entityId: updatedEvent.id,
+        action: 'upsert',
+        baseRevision: previousRevision,
+        payloadJson: serializeEventBundle({
+          event: updatedEvent,
+          segments: updatedSegments,
+          volume: null,
+          diaper: null,
+        }),
+        nowIso,
+      });
       return { event: updatedEvent, segments: updatedSegments };
     });
   });
@@ -376,6 +440,7 @@ export async function stopNursing(
         ]);
       }
 
+      const previousRevision = event.revision;
       const opId = input.operationId ?? deps.uuid();
       await db.runAsync(
         `UPDATE events
@@ -392,6 +457,20 @@ export async function stopNursing(
         [input.eventId],
       );
       if (!updatedEvent) throw new Error('Não foi possível carregar a mamada encerrada.');
+      await enqueueOutboxEntry(db, {
+        operationId: opId,
+        entityType: 'event',
+        entityId: updatedEvent.id,
+        action: 'upsert',
+        baseRevision: previousRevision,
+        payloadJson: serializeEventBundle({
+          event: updatedEvent,
+          segments: updatedSegments,
+          volume: null,
+          diaper: null,
+        }),
+        nowIso,
+      });
       return { event: updatedEvent, segments: updatedSegments };
     });
   });
@@ -498,6 +577,20 @@ export async function logRetrospectiveNursing(
         [eventId],
       );
       if (!event) throw new Error('Não foi possível carregar o registro da mamada.');
+      await enqueueOutboxEntry(db, {
+        operationId: opId,
+        entityType: 'event',
+        entityId: event.id,
+        action: 'upsert',
+        baseRevision: null,
+        payloadJson: serializeEventBundle({
+          event,
+          segments,
+          volume: null,
+          diaper: null,
+        }),
+        nowIso,
+      });
       return { event, segments };
     });
   });
@@ -569,6 +662,24 @@ export async function logVolumeEvent(
         eventId,
       ]);
       if (!created) throw new Error('Não foi possível carregar o registro de volume.');
+      const volume = await db.getFirstAsync<VolumeEntryRow>(
+        'SELECT * FROM volume_entries WHERE event_id = ?',
+        [eventId],
+      );
+      await enqueueOutboxEntry(db, {
+        operationId: opId,
+        entityType: 'event',
+        entityId: created.id,
+        action: 'upsert',
+        baseRevision: null,
+        payloadJson: serializeEventBundle({
+          event: created,
+          segments: [],
+          volume,
+          diaper: null,
+        }),
+        nowIso,
+      });
       return created;
     });
   });
@@ -635,6 +746,24 @@ export async function logDiaper(
         eventId,
       ]);
       if (!created) throw new Error('Não foi possível carregar o registro da fralda.');
+      const diaper = await db.getFirstAsync<DiaperEntryRow>(
+        'SELECT * FROM diaper_entries WHERE event_id = ?',
+        [eventId],
+      );
+      await enqueueOutboxEntry(db, {
+        operationId: opId,
+        entityType: 'event',
+        entityId: created.id,
+        action: 'upsert',
+        baseRevision: null,
+        payloadJson: serializeEventBundle({
+          event: created,
+          segments: [],
+          volume: null,
+          diaper,
+        }),
+        nowIso,
+      });
       return created;
     });
   });
@@ -695,6 +824,20 @@ export async function logSleepRetrospective(
         eventId,
       ]);
       if (!created) throw new Error('Não foi possível carregar o registro do sono.');
+      await enqueueOutboxEntry(db, {
+        operationId: opId,
+        entityType: 'event',
+        entityId: created.id,
+        action: 'upsert',
+        baseRevision: null,
+        payloadJson: serializeEventBundle({
+          event: created,
+          segments: [],
+          volume: null,
+          diaper: null,
+        }),
+        nowIso,
+      });
       return created;
     });
   });
@@ -756,6 +899,20 @@ export async function logNote(
         eventId,
       ]);
       if (!created) throw new Error('Não foi possível carregar a anotação.');
+      await enqueueOutboxEntry(db, {
+        operationId: opId,
+        entityType: 'event',
+        entityId: created.id,
+        action: 'upsert',
+        baseRevision: null,
+        payloadJson: serializeEventBundle({
+          event: created,
+          segments: [],
+          volume: null,
+          diaper: null,
+        }),
+        nowIso,
+      });
       return created;
     });
   });
@@ -952,6 +1109,21 @@ export async function updateEvent(
         [input.eventId],
       );
 
+      await enqueueOutboxEntry(db, {
+        operationId: opId,
+        entityType: 'event',
+        entityId: updated.id,
+        action: 'upsert',
+        baseRevision: existing.revision,
+        payloadJson: serializeEventBundle({
+          event: updated,
+          segments,
+          volume,
+          diaper,
+        }),
+        nowIso,
+      });
+
       return { event: updated, segments, volume, diaper };
     });
   });
@@ -960,14 +1132,44 @@ export async function updateEvent(
 export async function deleteEvent(
   db: SqliteExecutor,
   writeQueue: WriteQueue,
-  input: { childId: string; eventId: string },
+  input: { childId: string; eventId: string; operationId?: string },
+  deps: DomainDeps = defaultDomainDeps,
 ): Promise<boolean> {
+  const nowIso = deps.clock().toISOString();
+  const opId = input.operationId ?? deps.uuid();
+
   return await writeQueue.enqueue(async () => {
-    const res = await db.runAsync('DELETE FROM events WHERE id = ? AND child_id = ?', [
-      input.eventId,
-      input.childId,
-    ]);
-    return res.changes > 0;
+    return await db.withTransactionAsync(async () => {
+      const existing = await db.getFirstAsync<EventRow>(
+        'SELECT * FROM events WHERE id = ? AND child_id = ?',
+        [input.eventId, input.childId],
+      );
+      if (!existing) {
+        return false;
+      }
+
+      const res = await db.runAsync('DELETE FROM events WHERE id = ? AND child_id = ?', [
+        input.eventId,
+        input.childId,
+      ]);
+      if (res.changes > 0) {
+        await enqueueOutboxEntry(db, {
+          operationId: opId,
+          entityType: 'event',
+          entityId: existing.id,
+          action: 'delete',
+          baseRevision: existing.revision,
+          payloadJson: serializeEventBundle({
+            event: existing,
+            segments: [],
+            volume: null,
+            diaper: null,
+          }),
+          nowIso,
+        });
+      }
+      return res.changes > 0;
+    });
   });
 }
 

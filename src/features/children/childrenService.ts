@@ -11,6 +11,7 @@ import type {
 import type { WriteQueue } from '@/db/writeQueue';
 import { defaultDomainDeps, type DomainDeps } from '@/features/common/clock';
 import { NotFoundError, ValidationError } from '@/features/common/errors';
+import { enqueueOutboxEntry } from '@/features/sync/outboxRepository';
 import { getDeviceTimeZone, parseDateKey } from '@/features/time/timezone';
 
 export interface ChildShortcutPreference extends ChildPreferenceRow {
@@ -187,6 +188,32 @@ export async function createChild(
       if (!created) {
         throw new Error('Não foi possível carregar o perfil da criança.');
       }
+
+      const createdPrefs = await db.getAllAsync<ChildPreferenceRow>(
+        'SELECT * FROM child_preferences WHERE child_id = ? ORDER BY sort_order ASC, activity_code ASC',
+        [id],
+      );
+
+      await enqueueOutboxEntry(db, {
+        operationId: deps.uuid(),
+        entityType: 'child',
+        entityId: created.id,
+        action: 'upsert',
+        baseRevision: null,
+        payloadJson: JSON.stringify(created),
+        nowIso,
+      });
+
+      await enqueueOutboxEntry(db, {
+        operationId: deps.uuid(),
+        entityType: 'child_preferences',
+        entityId: created.id,
+        action: 'upsert',
+        baseRevision: null,
+        payloadJson: JSON.stringify({ childId: created.id, preferences: createdPrefs }),
+        nowIso,
+      });
+
       return created;
     });
   });
@@ -249,6 +276,17 @@ export async function updateChild(
       if (!updated) {
         throw new NotFoundError('CHILD_NOT_FOUND', 'Criança não encontrada.');
       }
+
+      await enqueueOutboxEntry(db, {
+        operationId: deps.uuid(),
+        entityType: 'child',
+        entityId: updated.id,
+        action: 'upsert',
+        baseRevision: 1,
+        payloadJson: JSON.stringify(updated),
+        nowIso,
+      });
+
       return updated;
     });
   });
@@ -274,15 +312,29 @@ export async function createCaregiver(
   const id = deps.uuid();
 
   return await writeQueue.enqueue(async () => {
-    await db.runAsync(
-      'INSERT INTO caregivers (id, display_name, created_at, updated_at) VALUES (?, ?, ?, ?)',
-      [id, trimmed, nowIso, nowIso],
-    );
-    const created = await db.getFirstAsync<CaregiverRow>('SELECT * FROM caregivers WHERE id = ?', [
-      id,
-    ]);
-    if (!created) throw new Error('Não foi possível carregar o cuidador.');
-    return created;
+    return await db.withTransactionAsync(async () => {
+      await db.runAsync(
+        'INSERT INTO caregivers (id, display_name, created_at, updated_at) VALUES (?, ?, ?, ?)',
+        [id, trimmed, nowIso, nowIso],
+      );
+      const created = await db.getFirstAsync<CaregiverRow>(
+        'SELECT * FROM caregivers WHERE id = ?',
+        [id],
+      );
+      if (!created) throw new Error('Não foi possível carregar o cuidador.');
+
+      await enqueueOutboxEntry(db, {
+        operationId: deps.uuid(),
+        entityType: 'caregiver',
+        entityId: created.id,
+        action: 'upsert',
+        baseRevision: null,
+        payloadJson: JSON.stringify(created),
+        nowIso,
+      });
+
+      return created;
+    });
   });
 }
 
@@ -290,15 +342,32 @@ export async function deleteCaregiver(
   db: SqliteExecutor,
   writeQueue: WriteQueue,
   caregiverId: string,
+  deps: DomainDeps = defaultDomainDeps,
 ): Promise<void> {
+  const nowIso = deps.clock().toISOString();
   await writeQueue.enqueue(async () => {
     await db.withTransactionAsync(async () => {
+      const existing = await db.getFirstAsync<CaregiverRow>(
+        'SELECT * FROM caregivers WHERE id = ?',
+        [caregiverId],
+      );
       await db.runAsync('DELETE FROM caregivers WHERE id = ?', [caregiverId]);
       const active = await db.getFirstAsync<{ value: string }>(
         "SELECT value FROM household_settings WHERE key = 'active_caregiver_id'",
       );
       if (active?.value === caregiverId) {
         await db.runAsync("DELETE FROM household_settings WHERE key = 'active_caregiver_id'");
+      }
+      if (existing) {
+        await enqueueOutboxEntry(db, {
+          operationId: deps.uuid(),
+          entityType: 'caregiver',
+          entityId: existing.id,
+          action: 'delete',
+          baseRevision: 1,
+          payloadJson: JSON.stringify(existing),
+          nowIso,
+        });
       }
     });
   });
@@ -323,7 +392,9 @@ export async function updateChildShortcuts(
   writeQueue: WriteQueue,
   childId: string,
   items: Array<{ activityCode: ActivityCode; isPinned: boolean; isVisible: boolean; sortOrder: number }>,
+  deps: DomainDeps = defaultDomainDeps,
 ): Promise<void> {
+  const nowIso = deps.clock().toISOString();
   await writeQueue.enqueue(async () => {
     await db.withTransactionAsync(async () => {
       for (const item of items) {
@@ -334,6 +405,21 @@ export async function updateChildShortcuts(
           [item.isPinned ? 1 : 0, item.isVisible ? 1 : 0, item.sortOrder, childId, item.activityCode],
         );
       }
+
+      const updatedPrefs = await db.getAllAsync<ChildPreferenceRow>(
+        'SELECT * FROM child_preferences WHERE child_id = ? ORDER BY sort_order ASC, activity_code ASC',
+        [childId],
+      );
+
+      await enqueueOutboxEntry(db, {
+        operationId: deps.uuid(),
+        entityType: 'child_preferences',
+        entityId: childId,
+        action: 'upsert',
+        baseRevision: 1,
+        payloadJson: JSON.stringify({ childId, preferences: updatedPrefs }),
+        nowIso,
+      });
     });
   });
 }

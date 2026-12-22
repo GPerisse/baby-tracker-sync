@@ -105,3 +105,38 @@ export interface HouseholdSettingRow {
   key: string;
   value: string;
 }
+
+export type SyncEntityType = 'child' | 'child_preferences' | 'caregiver' | 'event';
+export type SyncOutboxAction = 'upsert' | 'delete';
+export type SyncOutboxStatus = 'pending' | 'conflict' | 'failed';
+export type SyncConflictReason = 'revision_conflict' | 'competing_active_timer';
+export type SyncConflictStatus = 'open' | 'resolved';
+
+export interface SyncOutboxRow {
+  operation_id: string;
+  entity_type: SyncEntityType;
+  entity_id: string;
+  action: SyncOutboxAction;
+  base_revision: number | null;
+  payload_json: string;
+  status: SyncOutboxStatus;
+  attempts: number;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SyncConflictRow {
+  id: string;
+  entity_type: 'event';
+  entity_id: string;
+  operation_id: string;
+  local_payload_json: string;
+  remote_payload_json: string;
+  base_revision: number | null;
+  remote_revision: number;
+  reason: SyncConflictReason;
+  status: SyncConflictStatus;
+  created_at: string;
+  resolved_at: string | null;
+}
