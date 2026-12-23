@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useDatabase } from '@/db/DatabaseContext';
@@ -58,35 +58,47 @@ export default function TimelineScreen() {
     }
   }, [params.date, params.filter]);
 
+  const loadSeqRef = useRef(0);
+
   const loadTimeline = useCallback(async () => {
-    const allChildren = await listChildren(db);
-    setChildrenList(allChildren);
-    if (allChildren.length === 0) return;
+    const reqId = ++loadSeqRef.current;
+    try {
+      const allChildren = await listChildren(db);
+      if (reqId !== loadSeqRef.current) return;
+      setChildrenList(allChildren);
+      if (allChildren.length === 0) return;
 
-    const settings = await getHouseholdSettings(db);
-    const targetId =
-      settings.selected_child_id && allChildren.some((c) => c.id === settings.selected_child_id)
-        ? settings.selected_child_id
-        : allChildren[0].id;
+      const settings = await getHouseholdSettings(db);
+      if (reqId !== loadSeqRef.current) return;
+      const targetId =
+        settings.selected_child_id && allChildren.some((c) => c.id === settings.selected_child_id)
+          ? settings.selected_child_id
+          : allChildren[0].id;
 
-    const result = await getTimelineForDay(db, {
-      childId: targetId,
-      dateKey,
-      activityFilter: filter,
-    });
-    if (result) {
-      setChild(result.child);
-      setEvents(result.events);
+      const result = await getTimelineForDay(db, {
+        childId: targetId,
+        dateKey,
+        activityFilter: filter,
+      });
+      if (reqId !== loadSeqRef.current) return;
+      if (result) {
+        setChild(result.child);
+        setEvents(result.events);
+      }
+    } catch (err) {
+      if (typeof __DEV__ !== 'undefined' && __DEV__) {
+        console.warn('[Timeline] Falha ao carregar histórico:', err);
+      }
     }
   }, [db, dateKey, filter]);
 
   useEffect(() => {
-    loadTimeline();
+    void loadTimeline();
   }, [loadTimeline, dataVersion]);
 
   useFocusEffect(
     useCallback(() => {
-      loadTimeline();
+      void loadTimeline();
     }, [loadTimeline]),
   );
 

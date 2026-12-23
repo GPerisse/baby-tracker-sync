@@ -41,6 +41,7 @@ const VALID_SIDES: readonly NursingSide[] = ['left', 'right'];
 const VALID_EVENT_STATUSES: readonly EventStatus[] = ['active', 'completed'];
 
 export const DEFAULT_SYNC_TIMEOUT_MS = 15_000;
+const CURSOR_OVERLAP_MS = 2_000;
 
 export class SyncTimeoutError extends Error {
   readonly code = 'REQUEST_TIMEOUT';
@@ -607,9 +608,12 @@ export function createSupabaseSyncGateway(
       const prefsQuery = client.from('child_preferences').select('*').eq('household_id', hid);
 
       if (normalizedSince) {
-        caregiversQuery = caregiversQuery.gte('updated_at', normalizedSince);
-        childrenQuery = childrenQuery.gte('updated_at', normalizedSince);
-        eventsQuery = eventsQuery.gte('updated_at', normalizedSince);
+        const sinceWithOverlap = new Date(
+          Math.max(0, Date.parse(normalizedSince) - CURSOR_OVERLAP_MS),
+        ).toISOString();
+        caregiversQuery = caregiversQuery.gte('updated_at', sinceWithOverlap);
+        childrenQuery = childrenQuery.gte('updated_at', sinceWithOverlap);
+        eventsQuery = eventsQuery.gte('updated_at', sinceWithOverlap);
       } else {
         caregiversQuery = caregiversQuery.is('deleted_at', null);
         childrenQuery = childrenQuery.is('deleted_at', null);

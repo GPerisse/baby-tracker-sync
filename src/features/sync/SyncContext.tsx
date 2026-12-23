@@ -46,7 +46,8 @@ const REALTIME_TABLES = [
 ] as const;
 
 const LOCAL_WRITE_DEBOUNCE_MS = 500;
-const REALTIME_DEBOUNCE_MS = 350;
+const REALTIME_DEBOUNCE_MS = 300;
+const REALTIME_FALLBACK_POLL_MS = 10_000;
 const RECOVERY_INTERVAL_MS = 15_000;
 
 function isOfflineSyncMessage(message: string | null | undefined): boolean {
@@ -68,9 +69,12 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
   const [initialSyncCompleted, setInitialSyncCompleted] = useState(false);
+  const [isRealtimeSubscribed, setIsRealtimeSubscribed] = useState(false);
+  const [realtimeReconnectNonce, setRealtimeReconnectNonce] = useState(0);
 
   const mountedRef = useRef(true);
   const isSyncingRef = useRef(false);
+  const isRealtimeSubscribedRef = useRef(false);
   const queuedRealtimePullRef = useRef(false);
   const stateRef = useRef<SyncLifecycleState>('idle');
   const appStateRef = useRef<string>(AppState.currentState ?? 'active');
@@ -317,23 +321,32 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     };
   }, [activeHouseholdId, dataVersion, db, executeSync, isSyncActive, refreshSummary]);
 
-  // Supabase Realtime channel scoped strictly to household_id.
   useEffect(() => {
     if (!isSyncActive || !activeHouseholdId) {
+      isRealtimeSubscribedRef.current = false;
+      setIsRealtimeSubscribed(false);
       return;
     }
 
     const client = getSupabaseClient();
     if (!client) {
+      isRealtimeSubscribedRef.current = false;
+      setIsRealtimeSubscribed(false);
       return;
     }
 
     let active = true;
-    const filterExpr = `household_id=eq.${activeHouseholdId}`;
-    const channel: RealtimeChannel = client.channel(`household-sync:${activeHouseholdId}`);
+    let channel: RealtimeChannel | null = null;
+    isRealtimeSubscribedRef.current = false;
+    setIsRealtimeSubscribed(false);
 
-    const scheduleRealtimePull = () => {
+    const filterExpr = `household_id=eq.${activeHouseholdId}`;
+
+    const scheduleRealtimePull = (payload: { table?: string; eventType?: string }) => {
       if (!active) return;
+      if (typeof __DEV__ !== 'undefined' && __DEV__) {
+        console.log('[Realtime] evento:', payload.table, payload.eventType);
+      }
       if (realtimeTimerRef.current) {
         clearTimeout(realtimeTimerRef.current);
       }
@@ -348,44 +361,101 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       }, REALTIME_DEBOUNCE_MS);
     };
 
-    for (const table of REALTIME_TABLES) {
-      channel.on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table,
-          filter: filterExpr,
-        },
-        scheduleRealtimePull,
-      );
-    }
-
-    channel.subscribe((status) => {
-      if (!active || !mountedRef.current) return;
-      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-        return;
-      }
-      if (status === 'SUBSCRIBED' && stateRef.current === 'offline') {
-        void executeSync();
-      }
+    const { data: authSubscription } = client.auth.onAuthStateChange((_event, nextSession) => {
+      if (!active) return;
+      const nextAccessToken = nextSession?.access_token;
+      if (!nextAccessToken) return;
+      void Promise.resolve(client.realtime.setAuth(nextAccessToken)).catch((authErr: unknown) => {
+        if (typeof __DEV__ !== 'undefined' && __DEV__) {
+          console.warn(
+            '[Realtime] erro:',
+            authErr instanceof Error ? authErr.message : 'Falha ao atualizar sessão Realtime',
+          );
+        }
+      });
     });
+
+    const connectRealtimeChannel = async () => {
+      try {
+        const { data, error } = await client.auth.getSession();
+        if (error && typeof __DEV__ !== 'undefined' && __DEV__) {
+          console.warn('[Realtime] erro:', error.message);
+        }
+        const accessToken = data.session?.access_token;
+        if (accessToken) {
+          await client.realtime.setAuth(accessToken);
+        }
+      } catch (err) {
+        if (typeof __DEV__ !== 'undefined' && __DEV__) {
+          console.warn(
+            '[Realtime] erro:',
+            err instanceof Error ? err.message : 'Falha ao autenticar canal Realtime',
+          );
+        }
+      }
+
+      if (!active || !mountedRef.current) return;
+
+      const nextChannel: RealtimeChannel = client.channel(`household-sync:${activeHouseholdId}`);
+      channel = nextChannel;
+
+      for (const table of REALTIME_TABLES) {
+        nextChannel.on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table,
+            filter: filterExpr,
+          },
+          (payload) => {
+            scheduleRealtimePull(payload);
+          },
+        );
+      }
+
+      nextChannel.subscribe((status, err) => {
+        if (!active || !mountedRef.current) return;
+        if (typeof __DEV__ !== 'undefined' && __DEV__) {
+          console.log('[Realtime] status:', status);
+          if (err) {
+            console.warn('[Realtime] erro:', err.message);
+          }
+        }
+        const subscribed = status === 'SUBSCRIBED';
+        isRealtimeSubscribedRef.current = subscribed;
+        setIsRealtimeSubscribed(subscribed);
+
+        if (subscribed && (stateRef.current === 'offline' || stateRef.current === 'error')) {
+          void executeSync();
+        }
+      });
+    };
+
+    void connectRealtimeChannel();
 
     return () => {
       active = false;
+      isRealtimeSubscribedRef.current = false;
+      setIsRealtimeSubscribed(false);
+      authSubscription.subscription.unsubscribe();
       if (realtimeTimerRef.current) {
         clearTimeout(realtimeTimerRef.current);
         realtimeTimerRef.current = null;
       }
-      void client.removeChannel(channel).catch((err) => {
-        if (typeof __DEV__ !== 'undefined' && __DEV__) {
-          console.warn('[Sync]', 'Falha ao remover canal realtime:', err);
-        }
-      });
+      if (channel) {
+        void client.removeChannel(channel).catch((err: unknown) => {
+          if (typeof __DEV__ !== 'undefined' && __DEV__) {
+            console.warn(
+              '[Realtime] erro:',
+              err instanceof Error ? err.message : 'Falha ao encerrar canal Realtime',
+            );
+          }
+        });
+      }
     };
-  }, [activeHouseholdId, executeSync, isSyncActive]);
+  }, [activeHouseholdId, executeSync, isSyncActive, realtimeReconnectNonce]);
 
-  // Foreground resume & browser 'online' listeners.
   useEffect(() => {
     if (!isSyncActive || !activeHouseholdId) {
       return;
@@ -394,6 +464,9 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     const appStateSub = AppState.addEventListener('change', (nextState) => {
       appStateRef.current = nextState;
       if (nextState === 'active') {
+        if (!isRealtimeSubscribedRef.current && mountedRef.current) {
+          setRealtimeReconnectNonce((prev) => prev + 1);
+        }
         void executeSync();
       }
     });
@@ -404,6 +477,9 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       typeof window.removeEventListener === 'function';
 
     const handleOnline = () => {
+      if (!isRealtimeSubscribedRef.current && mountedRef.current) {
+        setRealtimeReconnectNonce((prev) => prev + 1);
+      }
       void executeSync();
     };
 
@@ -419,9 +495,24 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     };
   }, [activeHouseholdId, executeSync, isSyncActive]);
 
-  // Lightweight 15-second recovery poll when active and offline or holding pending items.
   useEffect(() => {
-    if (!isSyncActive || !activeHouseholdId) {
+    if (!isSyncActive || !activeHouseholdId || isRealtimeSubscribed) {
+      return;
+    }
+
+    const timer = setInterval(() => {
+      if (appStateRef.current === 'active' && !isSyncingRef.current) {
+        void executeSync();
+      }
+    }, REALTIME_FALLBACK_POLL_MS);
+
+    return () => {
+      clearInterval(timer);
+    };
+  }, [activeHouseholdId, executeSync, isRealtimeSubscribed, isSyncActive]);
+
+  useEffect(() => {
+    if (!isSyncActive || !activeHouseholdId || !isRealtimeSubscribed) {
       return;
     }
     const needsRecovery = pendingCount > 0 || state === 'offline' || state === 'error';
@@ -438,7 +529,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     return () => {
       clearInterval(timer);
     };
-  }, [activeHouseholdId, executeSync, isSyncActive, pendingCount, state]);
+  }, [activeHouseholdId, executeSync, isRealtimeSubscribed, isSyncActive, pendingCount, state]);
 
   const syncNow = useCallback(async (): Promise<void> => {
     await executeSync();

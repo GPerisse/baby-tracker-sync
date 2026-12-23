@@ -861,6 +861,21 @@ export async function pullRemoteChanges(
         );
         if (!childExists) continue;
 
+        const nextVisible = pref.is_visible === 1 ? 1 : 0;
+        const nextPinned = pref.is_pinned === 1 ? 1 : 0;
+        const existingPref = await db.getFirstAsync<ChildPreferenceRow>(
+          'SELECT * FROM child_preferences WHERE child_id = ? AND activity_code = ?',
+          [pref.child_id, pref.activity_code],
+        );
+        const prefChanged =
+          !existingPref ||
+          existingPref.is_visible !== nextVisible ||
+          existingPref.is_pinned !== nextPinned ||
+          existingPref.sort_order !== pref.sort_order;
+        if (!prefChanged) {
+          continue;
+        }
+
         await db.runAsync(
           `INSERT INTO child_preferences (
             child_id, activity_code, is_visible, is_pinned, sort_order
@@ -872,11 +887,12 @@ export async function pullRemoteChanges(
           [
             pref.child_id,
             pref.activity_code,
-            pref.is_visible === 1 ? 1 : 0,
-            pref.is_pinned === 1 ? 1 : 0,
+            nextVisible,
+            nextPinned,
             pref.sort_order,
           ],
         );
+        pulledCount += 1;
       }
 
       const normalizedEvents = snapshot.events.map((rawEv) =>

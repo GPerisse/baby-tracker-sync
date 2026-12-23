@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useDatabase } from '@/db/DatabaseContext';
@@ -39,33 +39,45 @@ export default function PatternsScreen() {
   const [summary, setSummary] = useState<PatternsSummary | null>(null);
   const [childModalOpen, setChildModalOpen] = useState(false);
 
+  const loadSeqRef = useRef(0);
+
   const loadPatterns = useCallback(async () => {
-    const allChildren = await listChildren(db);
-    setChildrenList(allChildren);
-    if (allChildren.length === 0) return;
+    const reqId = ++loadSeqRef.current;
+    try {
+      const allChildren = await listChildren(db);
+      if (reqId !== loadSeqRef.current) return;
+      setChildrenList(allChildren);
+      if (allChildren.length === 0) return;
 
-    const settings = await getHouseholdSettings(db);
-    const targetId =
-      settings.selected_child_id && allChildren.some((c) => c.id === settings.selected_child_id)
-        ? settings.selected_child_id
-        : allChildren[0].id;
+      const settings = await getHouseholdSettings(db);
+      if (reqId !== loadSeqRef.current) return;
+      const targetId =
+        settings.selected_child_id && allChildren.some((c) => c.id === settings.selected_child_id)
+          ? settings.selected_child_id
+          : allChildren[0].id;
 
-    const res = await getPatternsSummary(db, {
-      childId: targetId,
-      endDateKey,
-      mode,
-      nowIso: new Date().toISOString(),
-    });
-    setSummary(res);
+      const res = await getPatternsSummary(db, {
+        childId: targetId,
+        endDateKey,
+        mode,
+        nowIso: new Date().toISOString(),
+      });
+      if (reqId !== loadSeqRef.current) return;
+      setSummary(res);
+    } catch (err) {
+      if (typeof __DEV__ !== 'undefined' && __DEV__) {
+        console.warn('[Patterns] Falha ao carregar tendências:', err);
+      }
+    }
   }, [db, endDateKey, mode]);
 
   useEffect(() => {
-    loadPatterns();
+    void loadPatterns();
   }, [loadPatterns, dataVersion]);
 
   useFocusEffect(
     useCallback(() => {
-      loadPatterns();
+      void loadPatterns();
     }, [loadPatterns]),
   );
 

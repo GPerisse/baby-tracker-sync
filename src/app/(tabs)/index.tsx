@@ -1,7 +1,7 @@
 import { APP_LOCALE } from '@/i18n';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
   AppState,
@@ -92,40 +92,52 @@ export default function TodayScreen() {
     };
   }, []);
 
+  const loadSeqRef = useRef(0);
+
   const loadData = useCallback(async () => {
-    const allChildren = await listChildren(db);
-    setChildrenList(allChildren);
-    if (allChildren.length === 0) {
-      setSnapshot(null);
-      setLoaded(true);
-      if (sync.initialSyncCompleted) {
-        router.replace('/welcome');
+    const reqId = ++loadSeqRef.current;
+    try {
+      const allChildren = await listChildren(db);
+      if (reqId !== loadSeqRef.current) return;
+      setChildrenList(allChildren);
+      if (allChildren.length === 0) {
+        setSnapshot(null);
+        setLoaded(true);
+        if (sync.initialSyncCompleted) {
+          router.replace('/welcome');
+        }
+        return;
       }
-      return;
+
+      const settings = await getHouseholdSettings(db);
+      if (reqId !== loadSeqRef.current) return;
+      setActiveCaregiverId(settings.active_caregiver_id);
+      setShortcutsPromptDismissed(settings.shortcuts_prompt_dismissed);
+
+      const targetChildId =
+        settings.selected_child_id && allChildren.some((c) => c.id === settings.selected_child_id)
+          ? settings.selected_child_id
+          : allChildren[0].id;
+
+      const snap = await getTodaySnapshot(db, targetChildId);
+      if (reqId !== loadSeqRef.current) return;
+      setSnapshot(snap);
+      setLoaded(true);
+    } catch (err) {
+      if (typeof __DEV__ !== 'undefined' && __DEV__) {
+        console.warn('[Today] Falha ao carregar dados:', err);
+      }
     }
-
-    const settings = await getHouseholdSettings(db);
-    setActiveCaregiverId(settings.active_caregiver_id);
-    setShortcutsPromptDismissed(settings.shortcuts_prompt_dismissed);
-
-    const targetChildId =
-      settings.selected_child_id && allChildren.some((c) => c.id === settings.selected_child_id)
-        ? settings.selected_child_id
-        : allChildren[0].id;
-
-    const snap = await getTodaySnapshot(db, targetChildId);
-    setSnapshot(snap);
-    setLoaded(true);
   }, [db, router, sync.initialSyncCompleted]);
 
   useEffect(() => {
-    loadData();
+    void loadData();
   }, [loadData, dataVersion]);
 
   useFocusEffect(
     useCallback(() => {
       setNowIso(new Date().toISOString());
-      loadData();
+      void loadData();
     }, [loadData]),
   );
 
