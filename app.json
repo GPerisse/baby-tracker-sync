@@ -23,6 +23,15 @@
         "android.permission.WRITE_EXTERNAL_STORAGE"
       ]
     },
+    "web": {
+      "bundler": "metro",
+      "output": "single",
+      "name": "Baby Tracker",
+      "shortName": "Baby Tracker",
+      "lang": "pt-BR",
+      "themeColor": "#385645",
+      "backgroundColor": "#FAF7F1"
+    },
     "plugins": [
       "expo-router",
       "expo-sqlite",

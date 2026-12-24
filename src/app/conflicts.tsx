@@ -23,6 +23,7 @@ import {
   type ConflictPayloadDescription,
 } from '@/features/sync/syncFormatters';
 import { getDeviceTimeZone } from '@/features/time/timezone';
+import { confirmDialog } from '@/platform/dialogs';
 import { DetailHeader } from '@/ui/components/DetailHeader';
 import { FONT_FAMILY, SPACING, TYPOGRAPHY } from '@/ui/theme';
 import { useTheme } from '@/ui/ThemeContext';
@@ -134,6 +135,18 @@ export default function ConflictsScreen() {
     choice: 'keep_local' | 'keep_remote',
   ) => {
     if (resolvingId) return;
+    const confirmed = await confirmDialog({
+      title: choice === 'keep_local' ? 'Manter sua versão?' : 'Usar versão da nuvem?',
+      message:
+        choice === 'keep_local'
+          ? 'A versão deste aparelho será enviada para a nuvem e substituirá a versão do outro celular.'
+          : 'A versão salva na nuvem substituirá a edição feita neste aparelho.',
+      confirmText: choice === 'keep_local' ? 'Manter minha versão' : 'Usar versão da nuvem',
+      cancelText: 'Cancelar',
+      destructive: choice === 'keep_remote',
+    });
+    if (!confirmed) return;
+
     setErrorBanner(null);
     setResolvingId(conflictId);
     try {

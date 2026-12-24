@@ -7,6 +7,8 @@
     "start": "expo start",
     "android": "expo run:android",
     "db:seed": "node scripts/build-starter-db.mjs",
+    "web:prepare": "node scripts/prepare-web.mjs",
+    "web:build": "npm run web:prepare && npx expo export --platform web",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "verify:bundle": "npx expo export --platform android --output-dir dist-verify && rm -rf dist-verify",
@@ -16,6 +18,7 @@
   "dependencies": {
     "@expo-google-fonts/dm-sans": "^0.4.2",
     "@expo/config-plugins": "~58.0.0",
+    "@expo/metro-runtime": "~58.0.19",
     "@expo/vector-icons": "^15.0.2",
     "@noble/ciphers": "^2.5.0",
     "@noble/hashes": "^2.5.0",
@@ -37,14 +40,17 @@
     "expo-status-bar": "~58.0.6",
     "expo-system-ui": "~58.0.7",
     "react": "19.3.0",
-    "react-dom": "^19.3.0",
+    "react-dom": "19.3.0",
     "react-native": "0.88.2",
     "react-native-gesture-handler": "~3.3.0",
     "react-native-safe-area-context": "~5.11.1",
-    "react-native-screens": "~4.31.0"
+    "react-native-screens": "~4.31.0",
+    "react-native-web": "^0.21.4",
+    "sql.js": "^1.17.0"
   },
   "devDependencies": {
     "@types/react": "^19.3.3",
+    "@types/sql.js": "^1.16.1",
     "typescript": "~6.0.3",
     "vitest": "^3.2.7"
   }

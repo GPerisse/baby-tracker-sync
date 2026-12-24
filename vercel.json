@@ -1,0 +1,10 @@
+{
+  "buildCommand": "npm run web:build",
+  "outputDirectory": "dist",
+  "rewrites": [
+    {
+      "source": "/((?!_expo/|assets/|manifest\\.json|sw\\.js|sql-wasm\\.wasm|icon-192\\.png|icon-512\\.png|apple-touch-icon\\.png|favicon\\.ico).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

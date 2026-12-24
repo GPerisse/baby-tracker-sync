@@ -86,6 +86,10 @@ export function createMemoryRollbackStorage(initialContent: string | null = null
   };
 }
 
+function isWebBrowserRuntime(): boolean {
+  return typeof window !== 'undefined' && typeof document !== 'undefined';
+}
+
 function createExpoDocumentRollbackStorage(): RollbackStorage {
   const resolveFile = async () => {
     const FileSystem = await import('expo-file-system/legacy');
@@ -99,12 +103,14 @@ function createExpoDocumentRollbackStorage(): RollbackStorage {
 
   return {
     async write(content: string): Promise<void> {
+      if (isWebBrowserRuntime()) return;
       const { FileSystem, uri } = await resolveFile();
       await FileSystem.writeAsStringAsync(uri, content, {
         encoding: FileSystem.EncodingType.UTF8,
       });
     },
     async read(): Promise<string | null> {
+      if (isWebBrowserRuntime()) return null;
       const { FileSystem, uri } = await resolveFile();
       const info = await FileSystem.getInfoAsync(uri);
       if (!info.exists) {
@@ -115,6 +121,7 @@ function createExpoDocumentRollbackStorage(): RollbackStorage {
       });
     },
     async remove(): Promise<void> {
+      if (isWebBrowserRuntime()) return;
       const { FileSystem, uri } = await resolveFile();
       const info = await FileSystem.getInfoAsync(uri);
       if (info.exists) {

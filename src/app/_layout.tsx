@@ -8,12 +8,13 @@ import { Stack, useRouter, useSegments } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { DatabaseProvider, useDatabase } from '@/db/DatabaseContext';
 import { AuthProvider, useAuth } from '@/features/auth/AuthContext';
 import { SyncProvider } from '@/features/sync/SyncContext';
 import { restoreFromPayload, type HouseholdBackupPayload } from '@/platform/backupService';
+import { confirmDialog } from '@/platform/dialogs';
 import { cleanupTemporaryExports } from '@/platform/fileTransfer';
 import { reconcileReminders, replaceReminderSchedules } from '@/platform/remindersService';
 import { clearPreRestoreRollback, loadPreRestoreRollback } from '@/platform/restoreRollback';
@@ -21,7 +22,13 @@ import { ThemeProvider, useTheme } from '@/ui/ThemeContext';
 import { FONT_FAMILY, SPACING, TYPOGRAPHY } from '@/ui/theme';
 import BackupScreen from './backup';
 
-SplashScreen.preventAutoHideAsync().catch(() => undefined);
+if (Platform.OS !== 'web') {
+  SplashScreen.preventAutoHideAsync().catch((err: unknown) => {
+    if (typeof __DEV__ !== 'undefined' && __DEV__) {
+      console.warn('[SplashScreen] preventAutoHideAsync falhou:', err);
+    }
+  });
+}
 
 function RecoveryScreen() {
   const { db, writeQueue, migrationResult, recheckDatabase } = useDatabase();
@@ -50,42 +57,46 @@ function RecoveryScreen() {
     };
   }, [canOfferRollback]);
 
-  const handleRestorePreviousCopy = () => {
+  const handleRestorePreviousCopy = async () => {
     if (!rollbackPayload || restoringRollback) return;
     const names = rollbackPayload.tables.children.map((c) => c.display_name).join(', ');
     const detail = names
       ? `Os dados deste celular serão revertidos para a cópia salva antes da última restauração (${names}, ${rollbackPayload.counts.events} registros).`
       : `Os dados deste celular serão revertidos para a cópia salva antes da última restauração (${rollbackPayload.counts.events} registros).`;
 
-    Alert.alert('Restaurar cópia anterior?', detail, [
-      { text: 'Cancelar', style: 'cancel' },
-      {
-        text: 'Restaurar cópia anterior',
-        onPress: async () => {
-          setRestoringRollback(true);
-          setRollbackError(null);
-          try {
-            await restoreFromPayload({
-              liveDb: db,
-              writeQueue,
-              payload: rollbackPayload,
-            });
-            await replaceReminderSchedules(db, writeQueue).catch(() => undefined);
-            await recheckDatabase();
-            await clearPreRestoreRollback();
-            setRollbackPayload(null);
-          } catch (err) {
-            setRollbackError(
-              err instanceof Error
-                ? err.message
-                : 'Não foi possível restaurar a cópia anterior.',
-            );
-          } finally {
-            setRestoringRollback(false);
-          }
-        },
-      },
-    ]);
+    const confirmed = await confirmDialog({
+      title: 'Restaurar cópia anterior?',
+      message: detail,
+      confirmText: 'Restaurar cópia anterior',
+      cancelText: 'Cancelar',
+    });
+    if (!confirmed) return;
+
+    setRestoringRollback(true);
+    setRollbackError(null);
+    try {
+      await restoreFromPayload({
+        liveDb: db,
+        writeQueue,
+        payload: rollbackPayload,
+      });
+      await replaceReminderSchedules(db, writeQueue).catch((err: unknown) => {
+        if (typeof __DEV__ !== 'undefined' && __DEV__) {
+          console.warn('[Recovery] Falha ao reagendar lembretes:', err);
+        }
+      });
+      await recheckDatabase();
+      await clearPreRestoreRollback();
+      setRollbackPayload(null);
+    } catch (err) {
+      setRollbackError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível restaurar a cópia anterior.',
+      );
+    } finally {
+      setRestoringRollback(false);
+    }
   };
 
   if (showRestore) {
@@ -136,7 +147,9 @@ function RecoveryScreen() {
       ) : null}
       {canOfferRollback && rollbackPayload ? (
         <Pressable
-          onPress={handleRestorePreviousCopy}
+          onPress={() => {
+            void handleRestorePreviousCopy();
+          }}
           disabled={restoringRollback}
           accessibilityRole="button"
           accessibilityState={{ disabled: restoringRollback }}
@@ -223,29 +236,47 @@ function AppShell() {
     }
   }, [migrationResult.status, auth.status, onLoginRoute, router]);
 
-  if (migrationResult.status !== 'ready') {
+  useEffect(() => {
+    if (Platform.OS === 'web' && typeof document !== 'undefined') {
+      document.body.style.backgroundColor = theme.background;
+      document.documentElement.style.backgroundColor = theme.background;
+    }
+  }, [theme.background]);
+
+  const wrapWebShell = (content: React.ReactNode) => {
+    if (Platform.OS !== 'web') {
+      return content;
+    }
     return (
+      <View style={[styles.webOuter, { backgroundColor: theme.background }]}>
+        <View style={[styles.webInner, { backgroundColor: theme.background }]}>{content}</View>
+      </View>
+    );
+  };
+
+  if (migrationResult.status !== 'ready') {
+    return wrapWebShell(
       <>
         <StatusBar style={theme.mode === 'night' ? 'light' : 'dark'} />
         <RecoveryScreen />
-      </>
+      </>,
     );
   }
 
   if (auth.status === 'loading') {
-    return (
+    return wrapWebShell(
       <>
         <StatusBar style={theme.mode === 'night' ? 'light' : 'dark'} />
         <SafeAreaView style={[styles.loadingContainer, { backgroundColor: theme.background }]}>
           <ActivityIndicator size="small" color={theme.primary} />
           <Text style={[styles.loadingText, { color: theme.textMuted }]}>Carregando…</Text>
         </SafeAreaView>
-      </>
+      </>,
     );
   }
 
   if (auth.status === 'unconfigured') {
-    return (
+    return wrapWebShell(
       <>
         <StatusBar style={theme.mode === 'night' ? 'light' : 'dark'} />
         <SafeAreaView style={[styles.recoveryContainer, { backgroundColor: theme.background }]}>
@@ -256,12 +287,12 @@ function AppShell() {
             Defina as variáveis EXPO_PUBLIC_SUPABASE_URL e EXPO_PUBLIC_SUPABASE_ANON_KEY no arquivo .env e reinicie o aplicativo.
           </Text>
         </SafeAreaView>
-      </>
+      </>,
     );
   }
 
   if (auth.status === 'no_household') {
-    return (
+    return wrapWebShell(
       <>
         <StatusBar style={theme.mode === 'night' ? 'light' : 'dark'} />
         <SafeAreaView style={[styles.recoveryContainer, { backgroundColor: theme.background }]}>
@@ -308,11 +339,11 @@ function AppShell() {
             </Text>
           </Pressable>
         </SafeAreaView>
-      </>
+      </>,
     );
   }
 
-  return (
+  return wrapWebShell(
     <>
       <StatusBar style={theme.mode === 'night' ? 'light' : 'dark'} />
       <Stack
@@ -333,7 +364,7 @@ function AppShell() {
         </Stack.Protected>
         <Stack.Screen name="login" />
       </Stack>
-    </>
+    </>,
   );
 }
 
@@ -346,12 +377,34 @@ export default function RootLayout() {
   });
 
   useEffect(() => {
-    cleanupTemporaryExports().catch(() => undefined);
+    cleanupTemporaryExports().catch((err: unknown) => {
+      if (typeof __DEV__ !== 'undefined' && __DEV__) {
+        console.warn('[Startup] Falha ao limpar exportações temporárias:', err);
+      }
+    });
   }, []);
 
   useEffect(() => {
-    if (fontsLoaded || fontError) {
-      SplashScreen.hideAsync().catch(() => undefined);
+    const isDev = typeof __DEV__ !== 'undefined' && __DEV__;
+    if (
+      Platform.OS === 'web' &&
+      !isDev &&
+      typeof navigator !== 'undefined' &&
+      'serviceWorker' in navigator
+    ) {
+      navigator.serviceWorker.register('/sw.js').catch((err: unknown) => {
+        console.warn('[PWA] Falha ao registrar Service Worker:', err);
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' && (fontsLoaded || fontError)) {
+      SplashScreen.hideAsync().catch((err: unknown) => {
+        if (typeof __DEV__ !== 'undefined' && __DEV__) {
+          console.warn('[SplashScreen] hideAsync falhou:', err);
+        }
+      });
     }
   }, [fontsLoaded, fontError]);
 
@@ -375,6 +428,17 @@ export default function RootLayout() {
 }
 
 const styles = StyleSheet.create({
+  webOuter: {
+    flex: 1,
+    width: '100%',
+    alignItems: 'center',
+  },
+  webInner: {
+    flex: 1,
+    width: '100%',
+    maxWidth: 520,
+    alignSelf: 'center',
+  },
   loadingContainer: {
     flex: 1,
     justifyContent: 'center',

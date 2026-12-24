@@ -5,7 +5,6 @@ import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Alert,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -29,6 +28,7 @@ import {
 import { getLocalTimeParts, resolveEditedTime } from '@/features/time/timezone';
 import { buildBottleQuickAmounts, parseLocaleNumber } from '@/features/units/volume';
 import { ptBR } from '@/i18n/ptBR';
+import { confirmDialog } from '@/platform/dialogs';
 import { getActivityTitle } from '@/ui/components/eventFormatting';
 import { UnitAmountInput } from '@/ui/components/UnitAmountInput';
 import { FONT_FAMILY, SPACING, TYPOGRAPHY } from '@/ui/theme';
@@ -211,25 +211,20 @@ export default function EditEventScreen() {
     }
   };
 
-  const handleDelete = () => {
-    Alert.alert(
-      'Excluir registro?',
-      `Excluir o registro de ${getActivityTitle(ev.activity_code).toLowerCase()} de ${child.display_name}?`,
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Excluir',
-          style: 'destructive',
-          onPress: async () => {
-            await deleteEvent(db, writeQueue, {
-              childId: child.id,
-              eventId: ev.id,
-            });
-            router.back();
-          },
-        },
-      ],
-    );
+  const handleDelete = async () => {
+    const confirmed = await confirmDialog({
+      title: 'Excluir registro?',
+      message: `Excluir o registro de ${getActivityTitle(ev.activity_code).toLowerCase()} de ${child.display_name}?`,
+      confirmText: 'Excluir',
+      cancelText: 'Cancelar',
+      destructive: true,
+    });
+    if (!confirmed) return;
+    await deleteEvent(db, writeQueue, {
+      childId: child.id,
+      eventId: ev.id,
+    });
+    router.back();
   };
 
   return (
@@ -527,7 +522,9 @@ export default function EditEventScreen() {
           {/* Delete kept separate from Save per DESIGN.md */}
           <View style={styles.deleteSeparator}>
             <Pressable
-              onPress={handleDelete}
+              onPress={() => {
+                void handleDelete();
+              }}
               accessibilityRole="button"
               style={[
                 styles.deleteBtn,

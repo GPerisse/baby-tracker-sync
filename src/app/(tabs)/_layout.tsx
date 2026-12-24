@@ -2,12 +2,14 @@ import { Ionicons } from '@expo/vector-icons';
 import { Tabs } from 'expo-router';
 import React from 'react';
 import { Platform, Text, useWindowDimensions } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AndroidTabContainer } from '@/ui/components/AndroidTabContainer';
 import { ptBR } from '@/i18n/ptBR';
 import { FONT_FAMILY } from '@/ui/theme';
 import { useTheme } from '@/ui/ThemeContext';
 
 const android = Platform.OS === 'android';
+const web = Platform.OS === 'web';
 const labelStyle = { fontFamily: FONT_FAMILY.medium, fontSize: android ? 14 : 12 };
 const androidIconSize = 32;
 const androidLabelStyle = {
@@ -22,6 +24,7 @@ const androidLabelStyle = {
 export default function TabsLayout() {
   const { theme } = useTheme();
   const { fontScale } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
 
   const tabs = (
     <Tabs
@@ -33,12 +36,22 @@ export default function TabsLayout() {
         tabBarStyle: {
           backgroundColor: theme.surface,
           borderTopColor: theme.border,
-          paddingTop: android ? 0 : 4,
+          paddingTop: android ? 0 : web ? 6 : 4,
+          ...(web && {
+            height: 60 + Math.max(insets.bottom, 8),
+            paddingBottom: Math.max(insets.bottom, 8),
+          }),
           ...(android && {
             elevation: 0,
             height: 64 + Math.ceil(androidLabelStyle.lineHeight * Math.max(1, fontScale)),
           }),
         },
+        ...(web && {
+          tabBarItemStyle: {
+            cursor: 'pointer',
+            paddingVertical: 2,
+          },
+        }),
         ...(android && {
           tabBarLabelPosition: 'below-icon',
           tabBarIconStyle: { width: 36, height: 36, marginTop: 'auto', marginBottom: 4 },

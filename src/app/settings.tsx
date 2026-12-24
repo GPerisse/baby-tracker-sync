@@ -5,7 +5,7 @@ import Constants from 'expo-constants';
 import { useFocusEffect, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Alert,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -45,6 +45,7 @@ import {
   getLocalDateKey,
 } from '@/features/time/timezone';
 import { ptBR } from '@/i18n/ptBR';
+import { alertDialog, confirmDialog } from '@/platform/dialogs';
 import {
   createReminder,
   deleteReminder,
@@ -174,21 +175,31 @@ export default function SettingsScreen() {
     setNewCaregiverName('');
   };
 
-  const handleConfirmSignOut = () => {
-    Alert.alert(
-      'Sair da conta?',
-      'Os registros salvos neste aparelho serão preservados, mas você precisará entrar novamente para acessar o aplicativo.',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Sair da conta',
-          style: 'destructive',
-          onPress: () => {
-            void signOut();
-          },
-        },
-      ],
-    );
+  const handleConfirmSignOut = async () => {
+    const confirmed = await confirmDialog({
+      title: 'Sair da conta?',
+      message:
+        'Os registros salvos neste aparelho serão preservados, mas você precisará entrar novamente para acessar o aplicativo.',
+      confirmText: 'Sair da conta',
+      cancelText: 'Cancelar',
+      destructive: true,
+    });
+    if (confirmed) {
+      await signOut();
+    }
+  };
+
+  const handleConfirmDeleteCaregiver = async (cg: CaregiverRow) => {
+    const confirmed = await confirmDialog({
+      title: 'Remover cuidador?',
+      message: `Remover ${cg.display_name} da lista de cuidadores da família?`,
+      confirmText: 'Remover',
+      cancelText: 'Cancelar',
+      destructive: true,
+    });
+    if (confirmed) {
+      await deleteCaregiver(db, writeQueue, cg.id);
+    }
   };
 
   const handleToggleShortcutPin = async (code: ActivityCode) => {
@@ -381,7 +392,9 @@ export default function SettingsScreen() {
             ) : null}
 
             <Pressable
-              onPress={handleConfirmSignOut}
+              onPress={() => {
+                void handleConfirmSignOut();
+              }}
               accessibilityRole="button"
               style={[
                 styles.signOutBtn,
@@ -601,7 +614,9 @@ export default function SettingsScreen() {
                   </Pressable>
                   {!isLinkedSelf ? (
                     <Pressable
-                      onPress={() => deleteCaregiver(db, writeQueue, cg.id)}
+                      onPress={() => {
+                        void handleConfirmDeleteCaregiver(cg);
+                      }}
                       accessibilityRole="button"
                       accessibilityLabel={`Remover ${cg.display_name} da lista de cuidadores`}
                       style={styles.iconBtn}
@@ -676,6 +691,12 @@ export default function SettingsScreen() {
         {/* Reminders */}
         <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
           <Text style={[styles.cardTitle, { color: theme.text }]}>Lembretes</Text>
+          {Platform.OS === 'web' ? (
+            <Text style={[styles.cardSub, { color: theme.textMuted, marginBottom: 0 }]}>
+              Notificações locais ficam disponíveis no aplicativo instalado no Android.
+            </Text>
+          ) : (
+            <>
           {permissionState === 'denied' ? (
             <View style={[styles.permBanner, { backgroundColor: theme.dangerBg, borderColor: theme.danger }]}>
               <Text style={[styles.permText, { color: theme.danger }]}>
@@ -753,7 +774,7 @@ export default function SettingsScreen() {
                   useGenericMessage: newReminderGeneric,
                 });
                 if (!ok) {
-                  Alert.alert('Notificações desativadas', 'Ative as notificações para ver a prévia.');
+                  void alertDialog('Notificações desativadas', 'Ative as notificações para ver a prévia.');
                 }
               }}
               accessibilityRole="button"
@@ -789,6 +810,8 @@ export default function SettingsScreen() {
               </Pressable>
             </View>
           ))}
+            </>
+          )}
         </View>
 
         {/* Data & Backup */}

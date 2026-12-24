@@ -1,26 +1,54 @@
-import * as DocumentPicker from 'expo-document-picker';
-import * as FileSystem from 'expo-file-system/legacy';
-import * as Sharing from 'expo-sharing';
+import { Platform } from 'react-native';
 
 const EXPORT_DIR_NAME = 'baby_tracker_exports';
 
-function getExportDir(): string {
-  const base = FileSystem.cacheDirectory ?? FileSystem.documentDirectory;
-  if (!base) {
-    throw new Error('Nenhuma pasta disponível para salvar o arquivo.');
+async function loadNativeFileModules() {
+  const [FileSystem, Sharing, DocumentPicker] = await Promise.all([
+    import('expo-file-system/legacy'),
+    import('expo-sharing'),
+    import('expo-document-picker'),
+  ]);
+  return { FileSystem, Sharing, DocumentPicker };
+}
+
+function downloadWebFile(filename: string, content: string, mimeType: string): void {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') {
+    throw new Error('Download de arquivo indisponível neste navegador.');
   }
-  return `${base}${EXPORT_DIR_NAME}/`;
+  const blob = new Blob([content], { type: `${mimeType};charset=utf-8` });
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = filename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    document.body.removeChild(link);
+    setTimeout(() => {
+      URL.revokeObjectURL(objectUrl);
+    }, 1_000);
+  }
 }
 
 export async function cleanupTemporaryExports(): Promise<void> {
+  if (Platform.OS === 'web') {
+    return;
+  }
   try {
-    const dir = getExportDir();
+    const FileSystem = await import('expo-file-system/legacy');
+    const base = FileSystem.cacheDirectory ?? FileSystem.documentDirectory;
+    if (!base) return;
+    const dir = `${base}${EXPORT_DIR_NAME}/`;
     const info = await FileSystem.getInfoAsync(dir);
     if (info.exists) {
       await FileSystem.deleteAsync(dir, { idempotent: true });
     }
-  } catch {
-    // Best-effort cleanup on startup.
+  } catch (err) {
+    if (typeof __DEV__ !== 'undefined' && __DEV__) {
+      console.warn('[FileTransfer] Falha ao limpar exportações temporárias:', err);
+    }
   }
 }
 
@@ -31,7 +59,17 @@ export async function shareTemporaryFile(input: {
   dialogTitle: string;
   deleteAfterShare?: boolean;
 }): Promise<void> {
-  const dir = getExportDir();
+  if (Platform.OS === 'web') {
+    downloadWebFile(input.filename, input.content, input.mimeType);
+    return;
+  }
+
+  const { FileSystem, Sharing } = await loadNativeFileModules();
+  const base = FileSystem.cacheDirectory ?? FileSystem.documentDirectory;
+  if (!base) {
+    throw new Error('Nenhuma pasta disponível para salvar o arquivo.');
+  }
+  const dir = `${base}${EXPORT_DIR_NAME}/`;
   await FileSystem.makeDirectoryAsync(dir, { intermediates: true });
   const fileUri = `${dir}${input.filename}`;
   await FileSystem.writeAsStringAsync(fileUri, input.content, {
@@ -49,7 +87,11 @@ export async function shareTemporaryFile(input: {
     });
   } finally {
     if (input.deleteAfterShare ?? true) {
-      await FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => undefined);
+      await FileSystem.deleteAsync(fileUri, { idempotent: true }).catch((err: unknown) => {
+        if (typeof __DEV__ !== 'undefined' && __DEV__) {
+          console.warn('[FileTransfer] Falha ao remover arquivo temporário:', err);
+        }
+      });
     }
   }
 }
@@ -59,6 +101,11 @@ export async function pickBackupArchiveFile(): Promise<{
   uri: string;
   content: string;
 } | null> {
+  if (Platform.OS === 'web') {
+    throw new Error('A restauração de arquivos locais fica disponível no aplicativo instalado no Android.');
+  }
+
+  const { FileSystem, DocumentPicker } = await loadNativeFileModules();
   const result = await DocumentPicker.getDocumentAsync({
     type: ['application/json', 'application/octet-stream', '*/*'],
     copyToCacheDirectory: true,

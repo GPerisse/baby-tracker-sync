@@ -7,7 +7,7 @@ import { WriteQueue } from './writeQueue';
 
 interface DatabaseContextValue {
   db: SqliteExecutor;
-  rawDb: SQLiteDatabase;
+  rawDb: SQLiteDatabase | null;
   writeQueue: WriteQueue;
   migrationResult: MigrationResult;
   dataVersion: number;
@@ -39,11 +39,20 @@ function InnerDatabaseProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let active = true;
-    migrateDatabase(db).then((result) => {
-      if (active) {
-        setMigrationResult(result);
-      }
-    });
+    migrateDatabase(db)
+      .then((result) => {
+        if (active) {
+          setMigrationResult(result);
+        }
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setMigrationResult({
+            status: 'migration_failed',
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      });
     return () => {
       active = false;
     };

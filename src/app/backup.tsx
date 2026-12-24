@@ -1,10 +1,9 @@
 import { DateInput } from '@/ui/components/DateInput';
 import { DetailHeader } from '@/ui/components/DetailHeader';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import * as SQLite from 'expo-sqlite';
 import React, { useEffect, useState } from 'react';
 import {
-  Alert,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -14,7 +13,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useDatabase } from '@/db/DatabaseContext';
-import { createExpoSqliteExecutor } from '@/db/expoSqliteAdapter';
+import { withStagingSqliteDatabase } from '@/db/stagingSqlite';
 import type { ChildRow } from '@/db/types';
 import { getSelectedChild, listChildren } from '@/features/children/childrenService';
 import { formatDateInput, getDeviceTimeZone, getLocalDateKey, shiftDateKey } from '@/features/time/timezone';
@@ -27,11 +26,14 @@ import {
 } from '@/platform/backupService';
 import { ArchiveDecryptionError } from '@/platform/crypto';
 import { generateScopedChildCsv } from '@/platform/csvExport';
+import { alertDialog, confirmDialog } from '@/platform/dialogs';
 import { pickBackupArchiveFile, shareTemporaryFile } from '@/platform/fileTransfer';
 import { replaceReminderSchedules } from '@/platform/remindersService';
 import { savePreRestoreRollback } from '@/platform/restoreRollback';
 import { FONT_FAMILY, SPACING, TYPOGRAPHY } from '@/ui/theme';
 import { useTheme } from '@/ui/ThemeContext';
+
+const isWeb = Platform.OS === 'web';
 
 export default function BackupScreen() {
   const { db, writeQueue, recheckDatabase, migrationResult } = useDatabase();
@@ -78,42 +80,42 @@ export default function BackupScreen() {
     setErrorMsg(null);
     setStatusMsg(null);
 
-    Alert.alert(
-      'Compartilhar CSV sem criptografia?',
-      `Este CSV contém registros e anotações de ${selectedChild.display_name} de ${formatDateInput(csvStartDate)} a ${formatDateInput(csvEndDate)}, sem criptografia.`,
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Compartilhar CSV',
-          onPress: async () => {
-            setBusy(true);
-            try {
-              const { csv, rowCount } = await generateScopedChildCsv(db, {
-                childId: selectedChild.id,
-                locale: 'pt-BR',
-                startDateKey: csvStartDate,
-                endDateKey: csvEndDate,
-              });
-              const safeName = selectedChild.display_name
-                .toLowerCase()
-                .replace(/[^a-z0-9]+/g, '-');
-              await shareTemporaryFile({
-                filename: `${safeName}-${csvStartDate}-a-${csvEndDate}.csv`,
-                content: csv,
-                mimeType: 'text/csv',
-                dialogTitle: `Compartilhar CSV de ${selectedChild.display_name}`,
-                deleteAfterShare: true,
-              });
-              setStatusMsg(`CSV de ${selectedChild.display_name} compartilhado. Registros: ${rowCount}.`);
-            } catch (err) {
-              setErrorMsg(err instanceof Error ? err.message : 'Não foi possível exportar o CSV.');
-            } finally {
-              setBusy(false);
-            }
-          },
-        },
-      ],
-    );
+    const confirmed = await confirmDialog({
+      title: isWeb ? 'Baixar CSV sem criptografia?' : 'Compartilhar CSV sem criptografia?',
+      message: `Este CSV contém registros e anotações de ${selectedChild.display_name} de ${formatDateInput(csvStartDate)} a ${formatDateInput(csvEndDate)}, sem criptografia.`,
+      confirmText: isWeb ? 'Baixar CSV' : 'Compartilhar CSV',
+      cancelText: 'Cancelar',
+    });
+    if (!confirmed) return;
+
+    setBusy(true);
+    try {
+      const { csv, rowCount } = await generateScopedChildCsv(db, {
+        childId: selectedChild.id,
+        locale: 'pt-BR',
+        startDateKey: csvStartDate,
+        endDateKey: csvEndDate,
+      });
+      const safeName = selectedChild.display_name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-');
+      await shareTemporaryFile({
+        filename: `${safeName}-${csvStartDate}-a-${csvEndDate}.csv`,
+        content: csv,
+        mimeType: 'text/csv',
+        dialogTitle: `Compartilhar CSV de ${selectedChild.display_name}`,
+        deleteAfterShare: true,
+      });
+      setStatusMsg(
+        isWeb
+          ? `CSV de ${selectedChild.display_name} baixado. Registros: ${rowCount}.`
+          : `CSV de ${selectedChild.display_name} compartilhado. Registros: ${rowCount}.`,
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Não foi possível exportar o CSV.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleCreateBackup = async () => {
@@ -175,6 +177,10 @@ export default function BackupScreen() {
   };
 
   const handlePreviewRestore = async () => {
+    if (isWeb) {
+      setErrorMsg('A restauração de arquivos locais fica disponível no aplicativo instalado no Android.');
+      return;
+    }
     if (!pickedFile || busy) return;
     setErrorMsg(null);
     setStatusMsg(null);
@@ -185,84 +191,69 @@ export default function BackupScreen() {
     }
 
     setBusy(true);
-    const stagingName = `restore_staging_${Date.now()}.db`;
-    let rawStaging: SQLite.SQLiteDatabase | null = null;
     try {
-      rawStaging = await SQLite.openDatabaseAsync(stagingName);
-      const stagingExec = createExpoSqliteExecutor(rawStaging);
-      const preview = await validateAndStageBackup(
-        stagingExec,
-        pickedFile.content,
-        restorePassphrase,
+      const preview = await withStagingSqliteDatabase((stagingExec) =>
+        validateAndStageBackup(stagingExec, pickedFile.content, restorePassphrase),
       );
       setRestorePreview(preview);
     } catch (err) {
-      // Keep pickedFile selected so the user can retry the passphrase.
       if (err instanceof ArchiveDecryptionError || err instanceof ArchiveSchemaTooNewError) {
         setErrorMsg(err.message);
       } else {
         setErrorMsg(err instanceof Error ? err.message : 'Não foi possível validar o backup.');
       }
     } finally {
-      if (rawStaging) {
-        await rawStaging.closeAsync().catch(() => undefined);
-      }
-      await SQLite.deleteDatabaseAsync(stagingName).catch(() => undefined);
       setBusy(false);
     }
   };
 
-  const handleConfirmReplaceHousehold = () => {
+  const handleConfirmReplaceHousehold = async () => {
     if (!restorePreview || busy) return;
-    Alert.alert(
-      'Substituir os dados da família?',
-      `Os dados deste celular serão substituídos pelos do backup de ${restorePreview.childNames.join(', ') || 'sua família'}. Registros no backup: ${restorePreview.eventCount}.`,
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Substituir dados da família',
-          style: 'destructive',
-          onPress: async () => {
-            setBusy(true);
-            setErrorMsg(null);
-            try {
-              const { rollbackSnapshot } = await commitStagedRestore({
-                liveDb: db,
-                writeQueue,
-                preview: restorePreview,
-              });
-              let rollbackSaved = true;
-              try {
-                await savePreRestoreRollback(rollbackSnapshot);
-              } catch {
-                rollbackSaved = false;
-              }
-              await replaceReminderSchedules(db, writeQueue).catch(() => {
-                Alert.alert('Dados restaurados', 'Confira os horários dos lembretes nas configurações.');
-              });
-              await recheckDatabase();
-              setRestorePreview(null);
-              setPickedFile(null);
-              setRestorePassphrase('');
-              setStatusMsg(
-                rollbackSaved
-                  ? 'Os dados da família foram restaurados.'
-                  : 'Os dados da família foram restaurados (não foi possível gravar a cópia temporária local).',
-              );
-              router.replace('/(tabs)');
-            } catch (err) {
-              setErrorMsg(
-                err instanceof Error
-                  ? `Falha ao restaurar: ${err.message}. Os dados deste celular foram preservados.`
-                  : 'Falha ao restaurar. Os dados deste celular foram preservados.',
-              );
-            } finally {
-              setBusy(false);
-            }
-          },
-        },
-      ],
-    );
+    const confirmed = await confirmDialog({
+      title: 'Substituir os dados da família?',
+      message: `Os dados deste celular serão substituídos pelos do backup de ${restorePreview.childNames.join(', ') || 'sua família'}. Registros no backup: ${restorePreview.eventCount}.`,
+      confirmText: 'Substituir dados da família',
+      cancelText: 'Cancelar',
+      destructive: true,
+    });
+    if (!confirmed) return;
+
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const { rollbackSnapshot } = await commitStagedRestore({
+        liveDb: db,
+        writeQueue,
+        preview: restorePreview,
+      });
+      let rollbackSaved = true;
+      try {
+        await savePreRestoreRollback(rollbackSnapshot);
+      } catch {
+        rollbackSaved = false;
+      }
+      await replaceReminderSchedules(db, writeQueue).catch(() => {
+        void alertDialog('Dados restaurados', 'Confira os horários dos lembretes nas configurações.');
+      });
+      await recheckDatabase();
+      setRestorePreview(null);
+      setPickedFile(null);
+      setRestorePassphrase('');
+      setStatusMsg(
+        rollbackSaved
+          ? 'Os dados da família foram restaurados.'
+          : 'Os dados da família foram restaurados (não foi possível gravar a cópia temporária local).',
+      );
+      router.replace('/(tabs)');
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? `Falha ao restaurar: ${err.message}. Os dados deste celular foram preservados.`
+          : 'Falha ao restaurar. Os dados deste celular foram preservados.',
+      );
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -367,95 +358,105 @@ export default function BackupScreen() {
                   style={[styles.secondaryBtn, { borderColor: theme.primary, marginTop: SPACING.sm }]}
                 >
                   <Text style={[styles.secondaryBtnText, { color: theme.primary }]}>
-                    Compartilhar CSV de {selectedChild.display_name}
+                    {isWeb
+                      ? `Baixar CSV de ${selectedChild.display_name}`
+                      : `Compartilhar CSV de ${selectedChild.display_name}`}
                   </Text>
                 </Pressable>
               </View>
             ) : null}
           </>
         ) : null}
-        {/* Restore household */}
         <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
           <Text style={[styles.cardTitle, { color: theme.text }]}>Restaurar dados da família</Text>
-          <Text style={[styles.cardSub, { color: theme.textMuted }]}>
-            Selecione um arquivo .btbackup.json criptografado. Você poderá conferir o conteúdo antes de substituir os dados deste celular.
-          </Text>
-
-          <Pressable
-            disabled={busy}
-            onPress={handlePickArchive}
-            accessibilityRole="button"
-            style={[styles.secondaryBtn, { borderColor: theme.border, backgroundColor: theme.background }]}
-          >
-            <Text style={[styles.secondaryBtnText, { color: theme.text }]}>
-              {pickedFile ? `Arquivo: ${pickedFile.name}` : 'Escolher arquivo de backup'}
+          {isWeb ? (
+            <Text style={[styles.cardSub, { color: theme.textMuted, marginBottom: 0 }]}>
+              A restauração por arquivo local está disponível no aplicativo instalado no Android. Na versão Web, seus registros são restaurados automaticamente pela sincronização da conta da família.
             </Text>
-          </Pressable>
+          ) : (
+            <>
+              <Text style={[styles.cardSub, { color: theme.textMuted }]}>
+                Selecione um arquivo .btbackup.json criptografado. Você poderá conferir o conteúdo antes de substituir os dados deste celular.
+              </Text>
 
-          {pickedFile ? (
-            <View style={{ marginTop: SPACING.sm, gap: SPACING.sm }}>
-              <Text style={[styles.caption, { color: theme.textMuted }]}>Senha do arquivo</Text>
-              <TextInput
-                accessibilityLabel="Senha do arquivo"
-                value={restorePassphrase}
-                editable={!busy}
-                onChangeText={(text) => {
-                  setRestorePassphrase(text);
-                  setRestorePreview(null);
-                }}
-                secureTextEntry
-
-                placeholderTextColor={theme.textMuted}
-                style={[
-                  styles.input,
-                  { backgroundColor: theme.background, color: theme.text, borderColor: theme.border },
-                ]}
-              />
               <Pressable
-                onPress={handlePreviewRestore}
                 disabled={busy}
+                onPress={handlePickArchive}
                 accessibilityRole="button"
-                style={[styles.primaryBtn, { backgroundColor: theme.primary, opacity: busy ? 0.6 : 1 }]}
+                style={[styles.secondaryBtn, { borderColor: theme.border, backgroundColor: theme.background }]}
               >
-                <Text style={[styles.primaryBtnText, { color: theme.primaryText }]}>
-                  {busy ? 'Verificando backup…' : 'Conferir backup'}
+                <Text style={[styles.secondaryBtnText, { color: theme.text }]}>
+                  {pickedFile ? `Arquivo: ${pickedFile.name}` : 'Escolher arquivo de backup'}
                 </Text>
               </Pressable>
-            </View>
-          ) : null}
 
-          {restorePreview ? (
-            <View style={[styles.previewBox, { backgroundColor: theme.surfaceSubtle, borderColor: theme.primary }]}>
-              <Text style={[styles.previewTitle, { color: theme.text }]}>Prévia da restauração</Text>
-              <Text style={[styles.previewLine, { color: theme.text }]}>
-                Data do backup: {formatDateInput(restorePreview.createdAt.slice(0, 10))}
-              </Text>
-              <Text style={[styles.previewLine, { color: theme.text }]}>
-                Crianças: {restorePreview.childNames.join(', ') || 'Nenhuma'}
-              </Text>
-              <Text style={[styles.previewLine, { color: theme.text }]}>
-                Registros: {restorePreview.eventCount} ({restorePreview.activeTimerCount} cronômetros ativos)
-              </Text>
-              {restorePreview.earliestEventAt && restorePreview.latestEventAt ? (
-                <Text style={[styles.previewLine, { color: theme.text }]}>
-                  Período dos registros (UTC): {formatDateInput(restorePreview.earliestEventAt.slice(0, 10))} a {formatDateInput(restorePreview.latestEventAt.slice(0, 10))}
-                </Text>
+              {pickedFile ? (
+                <View style={{ marginTop: SPACING.sm, gap: SPACING.sm }}>
+                  <Text style={[styles.caption, { color: theme.textMuted }]}>Senha do arquivo</Text>
+                  <TextInput
+                    accessibilityLabel="Senha do arquivo"
+                    value={restorePassphrase}
+                    editable={!busy}
+                    onChangeText={(text) => {
+                      setRestorePassphrase(text);
+                      setRestorePreview(null);
+                    }}
+                    secureTextEntry
+                    placeholderTextColor={theme.textMuted}
+                    style={[
+                      styles.input,
+                      { backgroundColor: theme.background, color: theme.text, borderColor: theme.border },
+                    ]}
+                  />
+                  <Pressable
+                    onPress={handlePreviewRestore}
+                    disabled={busy}
+                    accessibilityRole="button"
+                    style={[styles.primaryBtn, { backgroundColor: theme.primary, opacity: busy ? 0.6 : 1 }]}
+                  >
+                    <Text style={[styles.primaryBtnText, { color: theme.primaryText }]}>
+                      {busy ? 'Verificando backup…' : 'Conferir backup'}
+                    </Text>
+                  </Pressable>
+                </View>
               ) : null}
-              <Text style={[styles.previewLine, { color: theme.textMuted }]}>
-                Perfis de crianças neste celular: {childrenList.length}
-              </Text>
-              <Pressable
-                onPress={handleConfirmReplaceHousehold}
-                disabled={busy}
-                accessibilityRole="button"
-                style={[styles.dangerBtn, { backgroundColor: theme.danger, marginTop: SPACING.sm }]}
-              >
-                <Text style={[styles.primaryBtnText, { color: theme.mode === 'night' ? theme.background : theme.surface }]}>
-                  Substituir dados da família
-                </Text>
-              </Pressable>
-            </View>
-          ) : null}
+
+              {restorePreview ? (
+                <View style={[styles.previewBox, { backgroundColor: theme.surfaceSubtle, borderColor: theme.primary }]}>
+                  <Text style={[styles.previewTitle, { color: theme.text }]}>Prévia da restauração</Text>
+                  <Text style={[styles.previewLine, { color: theme.text }]}>
+                    Data do backup: {formatDateInput(restorePreview.createdAt.slice(0, 10))}
+                  </Text>
+                  <Text style={[styles.previewLine, { color: theme.text }]}>
+                    Crianças: {restorePreview.childNames.join(', ') || 'Nenhuma'}
+                  </Text>
+                  <Text style={[styles.previewLine, { color: theme.text }]}>
+                    Registros: {restorePreview.eventCount} ({restorePreview.activeTimerCount} cronômetros ativos)
+                  </Text>
+                  {restorePreview.earliestEventAt && restorePreview.latestEventAt ? (
+                    <Text style={[styles.previewLine, { color: theme.text }]}>
+                      Período dos registros (UTC): {formatDateInput(restorePreview.earliestEventAt.slice(0, 10))} a {formatDateInput(restorePreview.latestEventAt.slice(0, 10))}
+                    </Text>
+                  ) : null}
+                  <Text style={[styles.previewLine, { color: theme.textMuted }]}>
+                    Perfis de crianças neste celular: {childrenList.length}
+                  </Text>
+                  <Pressable
+                    onPress={() => {
+                      void handleConfirmReplaceHousehold();
+                    }}
+                    disabled={busy}
+                    accessibilityRole="button"
+                    style={[styles.dangerBtn, { backgroundColor: theme.danger, marginTop: SPACING.sm }]}
+                  >
+                    <Text style={[styles.primaryBtnText, { color: theme.mode === 'night' ? theme.background : theme.surface }]}>
+                      Substituir dados da família
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null}
+            </>
+          )}
         </View>
 
       </ScrollView>

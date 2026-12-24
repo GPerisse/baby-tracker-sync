@@ -11,14 +11,18 @@ import type { WriteQueue } from '@/db/writeQueue';
 import { defaultDomainDeps, type DomainDeps } from '@/features/common/clock';
 import { ValidationError } from '@/features/common/errors';
 
-Notifications.setNotificationHandler({
-  handleNotification: async () => ({
-    shouldShowBanner: true,
-    shouldShowList: true,
-    shouldPlaySound: true,
-    shouldSetBadge: false,
-  }),
-});
+const isWeb = Platform.OS === 'web';
+
+if (!isWeb) {
+  Notifications.setNotificationHandler({
+    handleNotification: async () => ({
+      shouldShowBanner: true,
+      shouldShowList: true,
+      shouldPlaySound: true,
+      shouldSetBadge: false,
+    }),
+  });
+}
 
 export interface ReminderWithChild extends ReminderRow {
   child_name: string;
@@ -27,6 +31,7 @@ export interface ReminderWithChild extends ReminderRow {
 export type PermissionState = 'granted' | 'denied' | 'undetermined';
 
 export async function getReminderPermissionState(): Promise<PermissionState> {
+  if (isWeb) return 'undetermined';
   try {
     const perms = await Notifications.getPermissionsAsync();
     if (perms.granted) return 'granted';
@@ -37,6 +42,7 @@ export async function getReminderPermissionState(): Promise<PermissionState> {
 }
 
 export async function requestReminderPermissions(): Promise<boolean> {
+  if (isWeb) return false;
   try {
     if (Platform.OS === 'android') {
       await Notifications.setNotificationChannelAsync('care-reminders', {
@@ -177,9 +183,13 @@ export async function deleteReminder(
   const existing = await db.getFirstAsync<ReminderRow>('SELECT * FROM reminders WHERE id = ?', [
     reminderId,
   ]);
-  if (existing?.native_schedule_id) {
+  if (!isWeb && existing?.native_schedule_id) {
     await Notifications.cancelScheduledNotificationAsync(existing.native_schedule_id).catch(
-      () => undefined,
+      (err: unknown) => {
+        if (typeof __DEV__ !== 'undefined' && __DEV__) {
+          console.warn('[Reminders] Falha ao cancelar notificação:', err);
+        }
+      },
     );
   }
   await writeQueue.enqueue(async () => {
@@ -191,6 +201,7 @@ export async function previewReminderNotification(input: {
   childName: string;
   useGenericMessage: boolean;
 }): Promise<boolean> {
+  if (isWeb) return false;
   const granted = await requestReminderPermissions();
   if (!granted) return false;
 
@@ -206,8 +217,10 @@ export async function previewReminderNotification(input: {
   return true;
 }
 
-// A household replacement invalidates all previously scheduled reminders in this app.
 export async function replaceReminderSchedules(db: SqliteExecutor, writeQueue: WriteQueue) {
+  if (isWeb) {
+    return { scheduled: 0, permissionGranted: false };
+  }
   await Notifications.cancelAllScheduledNotificationsAsync();
   return reconcileReminders(db, writeQueue);
 }
@@ -216,6 +229,9 @@ export async function reconcileReminders(
   db: SqliteExecutor,
   writeQueue: WriteQueue,
 ): Promise<{ scheduled: number; permissionGranted: boolean }> {
+  if (isWeb) {
+    return { scheduled: 0, permissionGranted: false };
+  }
   const perm = await getReminderPermissionState();
   const reminders = await listReminders(db);
 
